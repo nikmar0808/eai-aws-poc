@@ -1,25 +1,39 @@
 # Origin of this repository
 
-`eai-backend-poc` was created on 9 October 2026 as a fresh-history copy of
-[`eai-azure-poc`](https://github.com/nikmar0808/eai-azure-poc), taken with `git archive` from tag `v1.0.0`
-(commit `415c99ebc96370ee33dd34a3c2b1ffe5c8316281`). No commit of the original repository is reachable from this one (ADR-001, ADR-010).
+`eai-aws-poc` was created in December 2026 as a fresh-history copy of
+[`eai-backend-poc`](https://github.com/nikmar0808/eai-backend-poc), taken with `git archive` from its `main` branch at
+commit `d7ef76c0b93c467719ef13e1e09ea318f09f39b4` (the promotion of 8 December 2026, one maintenance promotion after
+the tag `poc5-kubernetes`). No commit of the original repository is reachable from this one (ADR-001, ADR-022).
+
+`eai-backend-poc` itself was created from [`eai-azure-poc`](https://github.com/nikmar0808/eai-azure-poc) at tag
+`v1.0.0` in the same way; its own `docs/ORIGIN.md` records that step.
 
 ## Carried across
 
-| Path | Notes |
+Everything in `eai-backend-poc` at that commit: the four services, the three Compose files, the Helm chart, the kind
+configuration, the Kafka Connect image, the monitoring set, the scripts, the CI workflows, Dependabot's rules, the
+documents and the decision records ADR-001 to ADR-006, ADR-010 to ADR-012 and ADR-015 to ADR-021.
+
+## Changed in the first pull request
+
+| Path | Change |
 |---|---|
-| `01-java-ingestion-service/`, `02-python-transformation-api/` | The two backend services, unchanged at the time of import. The Python service still contains its optional Azure Monitor tracing (Phase E), switched on only when `APPLICATIONINSIGHTS_CONNECTION_STRING` is set |
-| `docker-compose.dev.yml` | The frontend services were removed |
-| `.env.sample`, `.gitattributes`, `.trivyignore` | Unchanged |
-| `.gitignore` | The Terraform entries were removed |
-| `docs/adr/ADR-001` to `ADR-003` | Still apply |
+| `README.md` | A status banner for the AWS work; this repository added to the table of related repositories |
+| `docs/ORIGIN.md` | This file, replacing the copied one |
+| `docs/adr/ADR-022-poc6-separate-repository.md`, `docs/adr/README.md` | Why this repository exists |
+| `scripts/set-required-checks.ps1` | Its default repository is this one |
+| `scripts/aws-billable-check.ps1` | New: lists everything in the AWS account that can cost money, in every enabled Region |
+| `deploy/helm/eai/values.yaml`, `deploy/monitoring/eai-alerts.test.yaml` | Alerts link to this repository's runbook |
 
-## Rewritten
+## Kept on purpose
 
-`.github/workflows/ci.yml` (Azure, Node and React jobs removed; the remaining jobs keep their names),
-`README.md`, and the pull request template.
+- The event schemas' `$id` values and the API documents' contact entries still name `eai-backend-poc`. They identify
+  where the contracts were first published; changing them would be a contract change with no benefit.
+- `ARCHITECTURE.md`, `RETROSPECTIVE.md` and the runbook describe the backend as copied. They are brought up to date as
+  the AWS work lands, and in full when it closes.
 
-## Left behind, on purpose
+## Not copied by `git archive`
 
-The Node and React frontends, all Terraform (`infra/`), the Azure documents, ADR-008 and ADR-009, and the
-Azure-only CI jobs. They remain in `eai-azure-poc`, which is frozen at `v1.0.0`.
+Repository settings live on GitHub, not in Git, so they were set again: the rulesets of `develop` and `main` with their
+required checks, the merge methods, the labels (including `breaking-change-approved`), the Actions permissions, the
+security alerts, and the repository secret `GITLEAKS_PROJECT_REGEX`.

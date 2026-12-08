@@ -1,6 +1,8 @@
 # Backend modernisation, tests, event streaming and Kubernetes: Java, Spring Boot, Python, FastAPI, PostgreSQL, Kafka, Debezium, Kubernetes, Helm, Docker, GitHub Actions
 
-> **Status: finished proof of concept, not production software.** The author used it to bring a long enterprise-integration background up to date with current practice. It starts from a working smart-meter ingestion backend and adds contract-first APIs, a layered test suite, API security, CI quality gates, a managed data layer, event streaming with Kafka, and deployment on Kubernetes with Helm, Strimzi and Prometheus. It was built on free-tier tools, with AI assistance, and every step was run and checked by the author. Limitations are stated openly below.
+> **Status: work in progress (POC 6, from December 2026).** This repository takes the finished [`eai-backend-poc`](https://github.com/nikmar0808/eai-backend-poc) to AWS: images in Amazon ECR, the same Helm chart on k3s on EC2 and, for a proof day, on Amazon EKS, PostgreSQL on Amazon RDS, passwords from Parameter Store, API Gateway in front, and Terraform run by HCP Terraform, with no stored AWS keys. Until POC 6 closes, the description below is still that of `eai-backend-poc` as it was copied.
+
+> **Status of the copied backend: finished proof of concept, not production software.** The author used it to bring a long enterprise-integration background up to date with current practice. It starts from a working smart-meter ingestion backend and adds contract-first APIs, a layered test suite, API security, CI quality gates, a managed data layer, event streaming with Kafka, and deployment on Kubernetes with Helm, Strimzi and Prometheus. It was built on free-tier tools, with AI assistance, and every step was run and checked by the author. Limitations are stated openly below.
 
 The backend receives smart-meter readings through a Java Spring Boot gateway, validates and stores them through a Python FastAPI service, and keeps them in PostgreSQL. Keycloak issues the tokens that callers present to the gateway.
 
@@ -55,10 +57,11 @@ One-shot jobs create the databases, users and topics, apply migrations, register
 |---|---|
 | [`enterprise-integration-azure`](https://github.com/nikmar0808/enterprise-integration-azure) | Multi-environment CI and release management: one immutable image promoted through Development, UAT and Production on virtual machines |
 | [`eai-azure-poc`](https://github.com/nikmar0808/eai-azure-poc) | The same application on Azure Container Apps, with a Node and a React frontend, a gated delivery pipeline, and the vulnerability and secret remediation exercise |
-| `eai-backend-poc` (this one) | The backend's testing, contract-first APIs, API security, CI quality gates, data layer, event streaming, and its deployment on Kubernetes |
+| [`eai-backend-poc`](https://github.com/nikmar0808/eai-backend-poc) | The backend's testing, contract-first APIs, API security, CI quality gates, data layer, event streaming, and its deployment on Kubernetes (kind) |
+| `eai-aws-poc` (this one) | The same backend deployed on AWS (work in progress) |
 | [`db-lab`](https://github.com/nikmar0808/db-lab) | PostgreSQL and MongoDB from Java and Python, on made-up utility data: the learning behind this repository's data layer |
 
-This repository was created from `eai-azure-poc` at tag `v1.0.0` with a fresh history; [`docs/ORIGIN.md`](docs/ORIGIN.md) records exactly what was carried across and what was left behind.
+This repository was created from `eai-backend-poc` (commit `d7ef76c`) with a fresh history, as `eai-backend-poc` was once created from `eai-azure-poc`; [`docs/ORIGIN.md`](docs/ORIGIN.md) records exactly what was carried across and what changed.
 
 ## Local quickstart
 
