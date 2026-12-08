@@ -144,4 +144,4 @@ monitoring:
     for: 1m
   # Stage 7: where each alert's runbook_url points. The templates add the section's anchor (#consumerlaghigh, ...).
   # main, not develop: a link in an alert must still work after the branch it was written on is gone.
-  runbookUrl: https://github.com/nikmar0808/eai-backend-poc/blob/main/docs/runbooks/k8s-triage.md
+  runbookUrl: https://github.com/nikmar0808/eai-aws-poc/blob/main/docs/runbooks/k8s-triage.md

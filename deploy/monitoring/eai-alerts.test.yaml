@@ -39,7 +39,7 @@ tests:
             exp_annotations:
               summary: "Consumer group usage-service is 12 events behind"
               description: "The group has not read its topics' newest events for a while: is the consumer running (kubectl -n eai get pods), and is it failing on events (its log; the .DLT topics)?"
-              runbook_url: "https://github.com/nikmar0808/eai-backend-poc/blob/main/docs/runbooks/k8s-triage.md#consumerlaghigh"
+              runbook_url: "https://github.com/nikmar0808/eai-aws-poc/blob/main/docs/runbooks/k8s-triage.md#consumerlaghigh"
 
   # ---- DeadLettersArrived: a dead-letter topic grew within the last 10 minutes ---------------------------------------
   - interval: 30s
@@ -68,7 +68,7 @@ tests:
             exp_annotations:
               summary: "Events were dead-lettered on grid-alerts.DLT"
               description: "A consumer met events it can never process and moved them to this topic. No pod is unhealthy and lag stays at 0, so only this alert shows it. Read the topic's newest messages and their headers, then discard them or fix the cause and replay."
-              runbook_url: "https://github.com/nikmar0808/eai-backend-poc/blob/main/docs/runbooks/k8s-triage.md#deadlettersarrived"
+              runbook_url: "https://github.com/nikmar0808/eai-aws-poc/blob/main/docs/runbooks/k8s-triage.md#deadlettersarrived"
       # At 20m the message is older than the window: the alert has resolved by itself.
       - eval_time: 20m
         alertname: DeadLettersArrived
