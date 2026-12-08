@@ -1,0 +1,30 @@
+{
+  "connector.class": "io.debezium.connector.postgresql.PostgresConnector",
+  "tasks.max": "1",
+
+  "database.hostname": "postgres-db",
+  "database.port": "5432",
+  "database.dbname": "smart_meter_warehouse",
+  "database.user": "debezium",
+  "database.password": "${env:DEBEZIUM_DB_PASSWORD}",
+
+  "topic.prefix": "eai",
+  "plugin.name": "pgoutput",
+  "slot.name": "debezium_outbox",
+  "publication.name": "dbz_outbox",
+  "publication.autocreate.mode": "disabled",
+  "table.include.list": "public.outbox",
+  "snapshot.mode": "no_data",
+  "tombstones.on.delete": "false",
+
+  "key.converter": "org.apache.kafka.connect.storage.StringConverter",
+  "value.converter": "org.apache.kafka.connect.json.JsonConverter",
+  "value.converter.schemas.enable": "false",
+
+  "transforms": "outbox",
+  "transforms.outbox.type": "io.debezium.transforms.outbox.EventRouter",
+  "transforms.outbox.route.by.field": "aggregatetype",
+  "transforms.outbox.route.topic.replacement": "${routedByValue}",
+  "transforms.outbox.table.expand.json.payload": "true",
+  "transforms.outbox.table.fields.additional.placement": "type:header:type"
+}

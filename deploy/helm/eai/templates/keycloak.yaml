@@ -1,0 +1,102 @@
+{{- /*
+Keycloak (POC 2) as a Deployment and Service, as Stage 1's deploy\k8s\keycloak.yaml, plus the realm ConfigMap that
+scripts\k8s-deploy.ps1 used to make from keycloak\eai-realm.json. Helm can read only files inside the chart folder,
+so the chart holds a copy of the realm file under files\keycloak\; scripts\k8s-helm.ps1 checks that the copy still
+matches the original before every install or upgrade.
+*/}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: keycloak-realm
+  labels:
+    {{- include "eai.labels" (dict "ctx" $ "app" "keycloak") | nindent 4 }}
+# .Files.Glob picks files of the chart by a pattern; .AsConfig writes them as ConfigMap data, one key per file named
+# after the file (eai-realm.json), its whole text as the value. The pod then sees /opt/keycloak/data/import/eai-realm.json.
+data:
+  {{- (.Files.Glob "files/keycloak/eai-realm.json").AsConfig | nindent 2 }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: keycloak
+  labels:
+    {{- include "eai.labels" (dict "ctx" $ "app" "keycloak") | nindent 4 }}
+spec:
+  selector:
+    app: keycloak
+  ports:
+    - name: http
+      port: 8080
+      targetPort: 8080
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: keycloak
+  labels:
+    {{- include "eai.labels" (dict "ctx" $ "app" "keycloak") | nindent 4 }}
+spec:
+  replicas: 1                          # start-dev: one copy only (its embedded database cannot be shared)
+  selector:
+    matchLabels:
+      app: keycloak
+  template:
+    metadata:
+      labels:
+        {{- include "eai.podLabels" (dict "app" "keycloak") | nindent 8 }}
+      annotations:
+        # Fingerprints of what the pod reads at start: a change to any of them rolls the pod (_helpers.tpl).
+        checksum/config: {{ include "eai.configChecksum" $ | quote }}
+        checksum/secrets: {{ include "eai.secretChecksum" $ | quote }}
+        # The realm is imported only at start: a changed realm file must roll the pod too.
+        checksum/realm: {{ .Files.Get "files/keycloak/eai-realm.json" | sha256sum | quote }}
+    spec:
+      containers:
+        - name: keycloak
+          image: {{ .Values.publicImages.keycloak }}
+          args: ["start-dev", "--import-realm"]
+          ports:
+            - name: http
+              containerPort: 8080
+            - name: management
+              containerPort: 9000
+          env:
+            - name: KC_BOOTSTRAP_ADMIN_USERNAME
+              value: admin
+            - name: KC_BOOTSTRAP_ADMIN_PASSWORD
+              valueFrom:
+                secretKeyRef: { name: {{ .Values.secretName }}, key: KEYCLOAK_ADMIN_PASSWORD }
+            - name: KC_HOSTNAME
+              valueFrom:
+                configMapKeyRef: { name: eai-config, key: KC_HOSTNAME }
+            - name: KC_HEALTH_ENABLED
+              value: "true"
+            - name: KEYCLOAK_CLIENT_SECRET
+              valueFrom:
+                secretKeyRef: { name: {{ .Values.secretName }}, key: KEYCLOAK_CLIENT_SECRET }
+            - name: TZ
+              valueFrom:
+                configMapKeyRef: { name: eai-config, key: TZ }
+          startupProbe:
+            httpGet: { path: /health/ready, port: management }
+            periodSeconds: 5
+            failureThreshold: 60
+          readinessProbe:
+            httpGet: { path: /health/ready, port: management }
+            periodSeconds: 10
+            timeoutSeconds: 3
+          livenessProbe:
+            httpGet: { path: /health/live, port: management }
+            periodSeconds: 20
+            timeoutSeconds: 3
+            failureThreshold: 3
+          resources:
+            {{- toYaml .Values.keycloak.resources | nindent 12 }}
+          volumeMounts:
+            - name: realm
+              mountPath: /opt/keycloak/data/import
+              readOnly: true
+      volumes:
+        - name: realm
+          configMap:
+            name: keycloak-realm

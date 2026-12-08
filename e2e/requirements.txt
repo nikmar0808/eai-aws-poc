@@ -1,0 +1,7 @@
+pytest==9.2.0
+httpx==0.29.0
+psycopg==3.3.9
+psycopg-binary==3.3.9
+# POC 4, Stage 6: the Kafka client behind scripts/kafka_lag.py (consumer lag), which the tests import. The same
+# version as notification-service: one librdkafka to know.
+confluent-kafka==2.16.2

@@ -1,0 +1,128 @@
+{{- /*
+Kafka Connect with Debezium and its two connectors, as Stage 2's deploy\k8s\kafka-connect.yaml and Stage 3's
+deploy\k8s\usage-outbox-connector.yaml. The Connect image now carries the build's own tag (image.tag), so a rebuilt
+image reaches the Connect pod: Strimzi makes that pod with pull policy IfNotPresent, which a reused "dev" tag defeated.
+The connectors are ordinary objects of the release. They need what the database Jobs (hooks) create: on a first
+install into an empty cluster a connector can fail until then (Part D says what Stage 7 does about it).
+"${strimzienv:...}" and "${routedByValue}" below are not Helm placeholders (those are written with double braces):
+they reach Kafka Connect unchanged, as in Stages 2 and 3.
+*/}}
+apiVersion: kafka.strimzi.io/v1
+kind: KafkaConnect
+metadata:
+  name: eai-connect
+  labels:
+    app.kubernetes.io/part-of: eai      # only Stage 2's label: Strimzi copies these onto the Connect pod (kafka.yaml says why)
+  annotations:
+    strimzi.io/use-connector-resources: "true"
+spec:
+  version: {{ .Values.kafka.version }}
+  replicas: {{ .Values.connect.replicas }}
+  image: {{ include "eai.image" (dict "ctx" $ "name" "eai-kafka-connect") }}
+  bootstrapServers: eai-kafka-bootstrap:9092
+  groupId: eai-connect
+  configStorageTopic: connect-configs
+  offsetStorageTopic: connect-offsets
+  statusStorageTopic: connect-status
+  config:
+    config.storage.replication.factor: 1
+    offset.storage.replication.factor: 1
+    status.storage.replication.factor: 1
+  template:
+    # Strimzi builds the Connect pod itself; template.pod lets a resource add to that pod. The checksum makes a
+    # changed Secret (the debezium password) roll the Connect pod, as for the services.
+    pod:
+      metadata:
+        annotations:
+          checksum/secrets: {{ include "eai.secretChecksum" $ | quote }}
+    connectContainer:
+      env:
+        - name: DEBEZIUM_DB_PASSWORD
+          valueFrom:
+            secretKeyRef: { name: {{ .Values.secretName }}, key: DEBEZIUM_DB_PASSWORD }
+        - name: TZ
+          valueFrom:
+            configMapKeyRef: { name: eai-config, key: TZ }
+  resources:
+    {{- toYaml .Values.connect.resources | nindent 4 }}
+  jvmOptions:
+    -Xms: {{ .Values.connect.heapMin }}
+    -Xmx: {{ .Values.connect.heapMax }}
+  {{- if .Values.monitoring.enabled }}
+  # Stage 5: the Connect worker's metrics (each connector task's state and records read), through the same JMX
+  # exporter as the broker; rules in the ConfigMap connect-metrics. Port 9404 (tcp-prometheus) on the Connect pod.
+  metricsConfig:
+    type: jmxPrometheusExporter
+    valueFrom:
+      configMapKeyRef:
+        name: connect-metrics
+        key: connect-metrics-config.yml
+  {{- end }}
+---
+apiVersion: kafka.strimzi.io/v1
+kind: KafkaConnector
+metadata:
+  name: outbox-connector
+  labels:
+    strimzi.io/cluster: eai-connect
+    {{- include "eai.labels" (dict "ctx" $ "app" "kafka-connect") | nindent 4 }}
+spec:
+  class: io.debezium.connector.postgresql.PostgresConnector
+  tasksMax: 1
+  config:
+    database.hostname: postgres-db
+    database.port: 5432
+    database.dbname: smart_meter_warehouse
+    database.user: debezium
+    database.password: ${strimzienv:DEBEZIUM_DB_PASSWORD}
+    topic.prefix: eai
+    plugin.name: pgoutput
+    slot.name: debezium_outbox
+    publication.name: dbz_outbox
+    publication.autocreate.mode: disabled
+    table.include.list: public.outbox
+    snapshot.mode: no_data
+    tombstones.on.delete: false
+    key.converter: org.apache.kafka.connect.storage.StringConverter
+    value.converter: org.apache.kafka.connect.json.JsonConverter
+    value.converter.schemas.enable: false
+    transforms: outbox
+    transforms.outbox.type: io.debezium.transforms.outbox.EventRouter
+    transforms.outbox.route.by.field: aggregatetype
+    transforms.outbox.route.topic.replacement: ${routedByValue}
+    transforms.outbox.table.expand.json.payload: true
+    transforms.outbox.table.fields.additional.placement: type:header:type
+---
+apiVersion: kafka.strimzi.io/v1
+kind: KafkaConnector
+metadata:
+  name: usage-outbox-connector
+  labels:
+    strimzi.io/cluster: eai-connect
+    {{- include "eai.labels" (dict "ctx" $ "app" "kafka-connect") | nindent 4 }}
+spec:
+  class: io.debezium.connector.postgresql.PostgresConnector
+  tasksMax: 1
+  config:
+    database.hostname: postgres-db
+    database.port: 5432
+    database.dbname: usage
+    database.user: debezium
+    database.password: ${strimzienv:DEBEZIUM_DB_PASSWORD}
+    topic.prefix: usage
+    plugin.name: pgoutput
+    slot.name: debezium_usage_outbox
+    publication.name: dbz_usage_outbox
+    publication.autocreate.mode: disabled
+    table.include.list: public.outbox
+    snapshot.mode: initial
+    tombstones.on.delete: false
+    key.converter: org.apache.kafka.connect.storage.StringConverter
+    value.converter: org.apache.kafka.connect.json.JsonConverter
+    value.converter.schemas.enable: false
+    transforms: outbox
+    transforms.outbox.type: io.debezium.transforms.outbox.EventRouter
+    transforms.outbox.route.by.field: aggregatetype
+    transforms.outbox.route.topic.replacement: ${routedByValue}
+    transforms.outbox.table.expand.json.payload: true
+    transforms.outbox.table.fields.additional.placement: type:header:type

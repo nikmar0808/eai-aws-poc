@@ -1,0 +1,12 @@
+# Not sent to Docker when the image is built: tests, local settings and caches, the database set-up script.
+tests/
+setup/
+.env
+.env.*
+.venv/
+**/__pycache__/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+htmlcov/
+.coverage

@@ -1,0 +1,5 @@
+# ruff for notification-service: the same named rule set as python-validator's ruff.toml (Stage 7 of POC 2), so both
+# Python services are held to one standard.
+#   E4 import placement, E7 statements, E9 syntax errors, F pyflakes (unused imports and names, undefined names)
+[lint]
+select = ["E4", "E7", "E9", "F"]

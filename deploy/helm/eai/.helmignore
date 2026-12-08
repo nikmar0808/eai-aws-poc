@@ -1,0 +1,8 @@
+# Files Helm leaves out when it packages or loads the chart (the same idea as .gitignore). The values files stay in:
+# a chart is installed from this folder, with -f naming the cluster's values file.
+.git/
+*.swp
+*.bak
+*.tmp
+*.orig
+.DS_Store

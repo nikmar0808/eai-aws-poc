@@ -1,0 +1,8 @@
+# What is particular to the laptop's kind cluster (Stage 0), given on top of values.yaml with -f. Only the settings
+# that differ between clusters belong here; everything else stays in values.yaml. POC 6 adds values-aws.yaml beside
+# this file (an ECR address, gp3 or local-path) and installs the same chart unchanged.
+image:
+  registry: localhost:5001  # the local registry linked to kind; "localhost" is read by the nodes' containerd, not by Windows
+storageClass: standard      # kind's StorageClass: a folder on the node
+monitoring:
+  enabled: true             # this cluster runs the monitoring stack (scripts\k8s-monitoring.ps1, Stage 5)

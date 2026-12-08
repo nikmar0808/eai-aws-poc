@@ -1,0 +1,13 @@
+# Test and check tools (never in the image). Same versions as python-validator's where both use a tool.
+-r requirements.txt
+# TestClient (FastAPI's in-memory client) needs httpx.
+httpx==0.29.0
+pytest==9.2.0
+pytest-cov==7.1.0
+ruff==0.17.6
+mypy==2.4.1
+# The contract tests check the service's view of each event against the shared JSON Schemas in docs/api/events.
+jsonschema==4.26.0
+rfc3339-validator==0.1.4
+# Throwaway PostgreSQL and Kafka in Docker for the tests (lesson A9).
+testcontainers==4.15.0

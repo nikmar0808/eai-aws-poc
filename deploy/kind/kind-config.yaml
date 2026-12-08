@@ -1,0 +1,21 @@
+# The local Kubernetes cluster for eai-backend-poc, run by kind ("Kubernetes in Docker").
+# Each node below becomes one Docker container in Docker Desktop. This file is the only place the cluster's
+# shape and Kubernetes version are written down, so the same cluster can be made again anywhere, including CI.
+# Created and linked to the local image registry by scripts/kind-up.ps1; removed by scripts/kind-down.ps1.
+# Nothing in this file is used on AWS: there the cluster itself is different (k3s or EKS), only the
+# application's files are shared.
+kind: Cluster                               # the kind of object kind reads; always "Cluster" here
+apiVersion: kind.x-k8s.io/v1alpha4          # the version of kind's own configuration format (not of Kubernetes)
+name: eai                                   # the cluster's name; the kubectl context becomes "kind-eai"
+nodes:
+  # One control-plane node: runs the API server, etcd, the scheduler and the controllers (the cluster's manager).
+  # The image pins Kubernetes 1.36.4 by its digest (the sha256 value), as kind's release notes for kind v0.33.0
+  # list it; a digest cannot be changed later by anyone, so every cluster made from this file is identical.
+  - role: control-plane
+    image: kindest/node:v1.36.4@sha256:099e049362a1526b2db71494e1947aae99bd16290d7c895f2b7ea312e3cbfaed
+  # Two worker nodes: they run the application's pods. Two, not one, so that pods can be spread out and a node
+  # can be emptied ("drained") to watch its pods move to the other one.
+  - role: worker
+    image: kindest/node:v1.36.4@sha256:099e049362a1526b2db71494e1947aae99bd16290d7c895f2b7ea312e3cbfaed
+  - role: worker
+    image: kindest/node:v1.36.4@sha256:099e049362a1526b2db71494e1947aae99bd16290d7c895f2b7ea312e3cbfaed

@@ -1,0 +1,33 @@
+# .gitignore
+.env
+.env.*
+!.env.sample
+.env.local
+.env.*.local
+.gitleaks.toml
+
+**/target/
+**/.pytest_cache/
+**/__pycache__/
+*.db
+.vscode/
+*.zip
+*.pdf
+# misc folder has documents for internal use only, not part of the project
+misc
+*.pem
+eai-project-key
+
+*.class
+*.jar
+node_modules/
+
+.venv/
+.mypy_cache/
+.ruff_cache/
+
+.coverage
+coverage.xml
+htmlcov/
+.hypothesis/
+.schemathesis/

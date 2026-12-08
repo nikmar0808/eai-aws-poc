@@ -1,0 +1,93 @@
+{{- /*
+PostgreSQL as a one-pod StatefulSet with its own disk, as Stage 1's deploy\k8s\postgres.yaml. Its pod template is
+left exactly as before (no checksum annotations): a changed template would restart the database, and with it every
+service and both connectors, for nothing. The StorageClass comes from the cluster's values file.
+The disk (PersistentVolumeClaim data-postgres-db-0) is made by the StatefulSet, not by Helm: "helm uninstall" removes
+the StatefulSet but leaves the disk and its data.
+*/}}
+apiVersion: v1
+kind: Service
+metadata:
+  name: postgres-db
+  labels:
+    {{- include "eai.labels" (dict "ctx" $ "app" "postgres-db") | nindent 4 }}
+spec:
+  clusterIP: None                      # headless: the name resolves straight to the pod (postgres-db-0.postgres-db)
+  selector:
+    app: postgres-db
+  ports:
+    - name: postgres
+      port: 5432
+      targetPort: 5432
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: postgres-db
+  labels:
+    {{- include "eai.labels" (dict "ctx" $ "app" "postgres-db") | nindent 4 }}
+spec:
+  serviceName: postgres-db
+  replicas: 1
+  selector:
+    matchLabels:
+      app: postgres-db
+  template:
+    metadata:
+      labels:
+        {{- include "eai.podLabels" (dict "app" "postgres-db") | nindent 8 }}
+    spec:
+      containers:
+        - name: postgres
+          image: {{ .Values.publicImages.postgres }}
+          args: ["-c", "log_timezone={{ .Values.timezone }}", "-c", "timezone={{ .Values.timezone }}", "-c", "wal_level=logical"]
+          ports:
+            - name: postgres
+              containerPort: 5432
+          env:
+            - name: POSTGRES_USER
+              value: smart_meter_admin
+            - name: POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef: { name: {{ .Values.secretName }}, key: POSTGRES_PASSWORD }
+            - name: POSTGRES_DB
+              value: smart_meter_warehouse
+            - name: PGDATA
+              value: /var/lib/postgresql/data/pgdata
+            - name: TZ
+              valueFrom:
+                configMapKeyRef: { name: eai-config, key: TZ }
+          startupProbe:
+            exec:
+              command: ["pg_isready", "-h", "127.0.0.1", "-U", "smart_meter_admin", "-d", "smart_meter_warehouse"]
+            periodSeconds: 2
+            failureThreshold: 60
+          readinessProbe:
+            exec:
+              command: ["pg_isready", "-h", "127.0.0.1", "-U", "smart_meter_admin", "-d", "smart_meter_warehouse"]
+            periodSeconds: 5
+            timeoutSeconds: 3
+          livenessProbe:
+            exec:
+              command: ["pg_isready", "-h", "127.0.0.1", "-U", "smart_meter_admin", "-d", "smart_meter_warehouse"]
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 6
+          resources:
+            {{- toYaml .Values.postgres.resources | nindent 12 }}
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/postgresql/data
+  # A StatefulSet's claim template can never be changed after creation: the size and StorageClass below must stay
+  # what they were when the StatefulSet was first made (kind: standard, 2Gi).
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+        labels:
+          app: postgres-db
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        storageClassName: {{ required "storageClass is empty: give the cluster's values file (-f values-kind.yaml)" .Values.storageClass }}
+        resources:
+          requests:
+            storage: {{ .Values.postgres.storageSize }}

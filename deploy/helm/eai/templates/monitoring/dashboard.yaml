@@ -1,0 +1,17 @@
+{{- /*
+Stage 5: the EAI dashboard for Grafana, as a ConfigMap. Grafana's "sidecar" (a small helper container in the Grafana
+pod, part of the monitoring stack) watches for ConfigMaps labelled grafana_dashboard: "1" in every namespace and loads
+the JSON in them as dashboards. So the dashboard is kept in Git with the chart, and nobody builds it by hand in the
+Grafana screen (where it would be lost with the pod). The JSON is files\dashboards\eai-kafka.json.
+*/}}
+{{- if .Values.monitoring.enabled }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: eai-grafana-dashboard
+  labels:
+    {{- include "eai.labels" (dict "ctx" $ "app" "monitoring") | nindent 4 }}
+    grafana_dashboard: "1"                 # the label the sidecar looks for
+data:
+  {{- (.Files.Glob "files/dashboards/eai-kafka.json").AsConfig | nindent 2 }}
+{{- end }}

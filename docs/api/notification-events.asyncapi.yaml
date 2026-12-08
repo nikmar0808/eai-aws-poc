@@ -1,0 +1,158 @@
+asyncapi: 3.0.0
+info:
+  title: notification-service events
+  version: 1.0.0
+  description: |
+    What notification-service receives, and where it puts what it cannot process (POC 4, Stage 5). Each service
+    describes its own side: events.asyncapi.yaml (python-validator) and usage-events.asyncapi.yaml (usage-service) say
+    what they send; this document says what notification-service receives, with the same schema files, so the
+    documents can never disagree about a payload.
+
+    notification-service is a further interested party. It reads grid-alerts and usage-alerts as the consumer group
+    notification-service and writes one notice per event in its own database. Delivery is at least once, so it skips
+    an event_id it has already processed. An event it cannot process is retried while the cause may pass, then
+    published unchanged to the topic's dead-letter topic (<topic>.DLT, same partition), with headers saying where it
+    came from and why it failed; the offset is committed only after that copy is confirmed.
+  contact:
+    name: eai-backend-poc
+    url: https://github.com/nikmar0808/eai-backend-poc
+defaultContentType: application/json
+
+servers:
+  local:
+    host: 127.0.0.1:9092
+    protocol: kafka
+    description: The single local broker of docker-compose.events.yml (HOST listener). No security, development only.
+
+channels:
+  gridAlerts:
+    address: grid-alerts
+    title: Grid alerts
+    description: Published by python-validator (events.asyncapi.yaml). Key = grid_zone.
+    messages:
+      voltageExcursionDetected:
+        $ref: '#/components/messages/VoltageExcursionDetected'
+  usageAlerts:
+    address: usage-alerts
+    title: Usage alerts
+    description: Published by usage-service (usage-events.asyncapi.yaml). Key = meter_id.
+    messages:
+      usageThresholdExceeded:
+        $ref: '#/components/messages/UsageThresholdExceeded'
+  gridAlertsDeadLetter:
+    address: grid-alerts.DLT
+    title: Grid alerts that notification-service could not process
+    description: The original key and value, unchanged, in the original partition, with the dead-letter headers.
+    messages:
+      deadLetter:
+        $ref: '#/components/messages/DeadLetter'
+    bindings:
+      kafka:
+        topic: grid-alerts.DLT
+        partitions: 3
+        replicas: 1
+        topicConfiguration:
+          retention.ms: 1209600000
+          cleanup.policy: [delete]
+        bindingVersion: 0.5.0
+  usageAlertsDeadLetter:
+    address: usage-alerts.DLT
+    title: Usage alerts that notification-service could not process
+    description: The original key and value, unchanged, in the original partition, with the dead-letter headers.
+    messages:
+      deadLetter:
+        $ref: '#/components/messages/DeadLetter'
+    bindings:
+      kafka:
+        topic: usage-alerts.DLT
+        partitions: 3
+        replicas: 1
+        topicConfiguration:
+          retention.ms: 1209600000
+          cleanup.policy: [delete]
+        bindingVersion: 0.5.0
+
+operations:
+  receiveVoltageExcursionDetected:
+    action: receive
+    title: Notify a zone's duty desk of a voltage excursion
+    summary: One notice to the grid zone's registered contact; an unregistered zone is dead-lettered.
+    channel:
+      $ref: '#/channels/gridAlerts'
+    messages:
+      - $ref: '#/channels/gridAlerts/messages/voltageExcursionDetected'
+    bindings:
+      kafka:
+        groupId:
+          type: string
+          const: notification-service
+        bindingVersion: 0.5.0
+  receiveUsageThresholdExceeded:
+    action: receive
+    title: Notify customer care of a usage threshold crossed
+    summary: One notice per alert, naming the ReadingsStored event that caused it.
+    channel:
+      $ref: '#/channels/usageAlerts'
+    messages:
+      - $ref: '#/channels/usageAlerts/messages/usageThresholdExceeded'
+    bindings:
+      kafka:
+        groupId:
+          type: string
+          const: notification-service
+        bindingVersion: 0.5.0
+  sendGridAlertDeadLetter:
+    action: send
+    title: Dead-letter a grid alert
+    summary: A grid alert that failed for good, or on every retry.
+    channel:
+      $ref: '#/channels/gridAlertsDeadLetter'
+    messages:
+      - $ref: '#/channels/gridAlertsDeadLetter/messages/deadLetter'
+  sendUsageAlertDeadLetter:
+    action: send
+    title: Dead-letter a usage alert
+    summary: A usage alert that failed for good, or on every retry.
+    channel:
+      $ref: '#/channels/usageAlertsDeadLetter'
+    messages:
+      - $ref: '#/channels/usageAlertsDeadLetter/messages/deadLetter'
+
+components:
+  messages:
+    VoltageExcursionDetected:
+      name: VoltageExcursionDetected
+      title: Voltage excursion detected
+      contentType: application/json
+      payload:
+        $ref: './events/voltage-excursion-detected.schema.json'
+    UsageThresholdExceeded:
+      name: UsageThresholdExceeded
+      title: Usage threshold exceeded
+      contentType: application/json
+      payload:
+        $ref: './events/usage-threshold-exceeded.schema.json'
+    DeadLetter:
+      name: DeadLetter
+      title: A dead-lettered event
+      summary: The failed message exactly as it was read, so it can be replayed once the cause is fixed.
+      description: |
+        The value is the original bytes, which may not be valid JSON at all (that may be why it failed), so the payload
+        is described only as a string. The header names are those Spring's DeadLetterPublishingRecoverer writes, so
+        every .DLT topic of this system carries the same information whichever language wrote it.
+      contentType: application/octet-stream
+      headers:
+        type: object
+        required: [kafka_dlt-original-topic, kafka_dlt-original-partition, kafka_dlt-original-offset,
+                   kafka_dlt-original-consumer-group, kafka_dlt-exception-fqcn, kafka_dlt-exception-message]
+        properties:
+          kafka_dlt-original-topic: { type: string, description: The topic the event was read from. }
+          kafka_dlt-original-partition: { type: string, description: Its partition, as text. }
+          kafka_dlt-original-offset: { type: string, description: Its offset, as text. }
+          kafka_dlt-original-consumer-group: { type: string, const: notification-service }
+          kafka_dlt-exception-fqcn: { type: string, description: The Python class of the error, with its module. }
+          kafka_dlt-exception-message: { type: string, description: The error's message, at most 1000 characters. }
+          kafka_dlt-exception-stacktrace: { type: string, description: The end of the traceback, at most 4000 characters. }
+          notification_dlt-attempts: { type: string, description: How many times the event was tried. }
+      payload:
+        type: string

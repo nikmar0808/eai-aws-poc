@@ -1,0 +1,75 @@
+{{- /*
+notification-service as a Deployment and Service, as Stage 3's deploy\k8s\notification-service.yaml. New in Stage 4:
+an init container that waits until its migrations (the Job notification-db-migrate, a Helm hook) have run.
+*/}}
+apiVersion: v1
+kind: Service
+metadata:
+  name: notification-service
+  labels:
+    {{- include "eai.labels" (dict "ctx" $ "app" "notification-service") | nindent 4 }}
+spec:
+  selector:
+    app: notification-service
+  ports:
+    - name: http
+      port: 8087
+      targetPort: 8087
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: notification-service
+  labels:
+    {{- include "eai.labels" (dict "ctx" $ "app" "notification-service") | nindent 4 }}
+spec:
+  replicas: {{ .Values.notificationService.replicas }}
+  selector:
+    matchLabels:
+      app: notification-service
+  template:
+    metadata:
+      labels:
+        {{- include "eai.podLabels" (dict "app" "notification-service") | nindent 8 }}
+      annotations:
+        checksum/config: {{ include "eai.configChecksum" $ | quote }}
+        checksum/secrets: {{ include "eai.secretChecksum" $ | quote }}
+    spec:
+      initContainers:
+        # Connects as notification_app and reads Alembic's table: succeeds once database, user and migrations exist.
+        {{- include "eai.waitFor" (dict "ctx" $ "name" "wait-for-migrations" "check" "psql -tAc 'select 1 from alembic_version' >/dev/null 2>&1" "env" (list
+              (dict "name" "PGUSER" "value" "notification_app")
+              (dict "name" "PGDATABASE" "value" "notification")
+              (dict "name" "PGPASSWORD" "valueFrom" (dict "secretKeyRef" (dict "name" .Values.secretName "key" "NOTIFICATION_DB_PASSWORD"))))) | nindent 8 }}
+      containers:
+        - name: notification-service
+          image: {{ include "eai.image" (dict "ctx" $ "name" "eai-notification-service") }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          ports:
+            - name: http
+              containerPort: 8087
+          env:
+            - name: NOTIFICATION_DB_HOST
+              value: postgres-db
+            - name: NOTIFICATION_DB_USER
+              value: notification_app
+            - name: NOTIFICATION_DB_PASSWORD
+              valueFrom:
+                secretKeyRef: { name: {{ .Values.secretName }}, key: NOTIFICATION_DB_PASSWORD }
+            - name: KAFKA_BOOTSTRAP_SERVERS
+              value: eai-kafka-bootstrap:9092
+            - name: TZ
+              valueFrom:
+                configMapKeyRef: { name: eai-config, key: TZ }
+          readinessProbe:
+            httpGet: { path: /health, port: http }
+            initialDelaySeconds: 3
+            periodSeconds: 10
+            timeoutSeconds: 3
+          livenessProbe:
+            httpGet: { path: /openapi.json, port: http }
+            periodSeconds: 20
+            timeoutSeconds: 3
+            failureThreshold: 3
+          resources:
+            {{- toYaml .Values.notificationService.resources | nindent 12 }}

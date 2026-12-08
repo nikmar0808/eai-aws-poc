@@ -1,0 +1,608 @@
+name: CI
+
+# Derived from eai-azure-poc's ci.yml (see docs/ORIGIN.md).
+# Kept unchanged: secret-scan, dependency-scan, java-build-test, python-build-test, image-scan.
+# Removed: node-build-check and react-build (the frontends are not in this repository), publish-images and
+# deploy-poc (they need an Azure subscription and the GitHub Environment "poc").
+# Job names are what branch rules call "required status checks": no job is renamed. Later gates are added to this file.
+#   push to develop or feature/**, and every pull request -> scans + build/test of both services
+#   pull_request                                           -> image-scan: build and Trivy-scan each image, push nothing
+# Added in POC 2: contract-lint (Stage 1)
+# Added in POC 2: e2e (Stage 4): the real stack, the cross-service suite, Schemathesis (blocking since Stage 7).
+# Added in POC 2, Stage 7: ruff and mypy (a ratchet) in python-build-test. Two more workflows hold the other Stage 7
+# gates: contract-check.yml (contract-breaking-change, oasdiff) and nightly-scan.yml (scheduled scans, ADR-012).
+# Added in POC 4, Stage 4: usage-build-test (the third service, with real Kafka and PostgreSQL through Testcontainers),
+# usage-service's image in image-scan, and its AsyncAPI document in contract-lint.
+# Added in POC 4, Stage 5: notification-build-test (the fourth service, Python, with real Kafka and PostgreSQL through
+# testcontainers-python), its image in image-scan, its AsyncAPI document in contract-lint; TruffleHog's image pinned.
+# Added in POC 4, Stage 6: e2e starts all three Compose files (the whole event chain), runs the chain tests with the
+# rest of the suite, and ends with a pipeline report: connectors, consumer lag (must drain to 0), dead letters.
+# Added in POC 5, Stage 7: chart-check (the Helm chart and its alert rules, no cluster) and k8s-kind (a throwaway kind
+# cluster on the runner: the chart installed from nothing, the health check, the e2e suite, an unchanged upgrade).
+# Added in POC 5, Stage 8: the Kafka Connect image in image-scan, with its own ignore file. chart-check, k8s-kind and the
+# Connect image scan became required checks on develop and main (scripts/set-required-checks.ps1 holds the list).
+
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+    branches: [develop, main]
+
+permissions:
+  contents: read
+
+jobs:
+  secret-scan:
+    runs-on: ubuntu-latest
+    if: >
+      github.event_name == 'pull_request' ||
+      (github.event_name == 'push' &&
+        (github.ref == 'refs/heads/develop' || startsWith(github.ref, 'refs/heads/feature/')))
+    steps:
+      - uses: actions/checkout@v7
+        with: { fetch-depth: 0 }
+      # Report "verified" (provably live) AND "unknown" (could not be checked) findings. Verified-only mode can never
+      # flag a home-made token, because there is no issuer to verify it against.
+      # version: the TruffleHog image the action runs. Without it the action pulls ghcr.io/...:latest whatever its own
+      # tag says, so a new release could fail a push in which nothing changed (Stage 4, lesson A12). Keep it equal to
+      # the action's tag: Dependabot moves the tag, and its pull request must move this value with it.
+      - uses: trufflesecurity/trufflehog@v3.100.1
+        with: { version: "3.100.1", extra_args: "--results=verified,unknown" }
+      # Gitleaks: generic secret rules plus the project's own retired literals. The literals live in the repository
+      # secret GITLEAKS_PROJECT_REGEX, never in the repository, and --redact keeps any finding out of this public log.
+      - name: Gitleaks scan of the full history
+        env:
+          PROJECT_REGEX: ${{ secrets.GITLEAKS_PROJECT_REGEX }}
+        run: |
+          set -e
+          if [ -z "$PROJECT_REGEX" ]; then echo "::error::repository secret GITLEAKS_PROJECT_REGEX is not set"; exit 1; fi
+          {
+            echo '[extend]'
+            echo 'useDefault = true'
+            echo '[[rules]]'
+            echo 'id = "eai-project-literals"'
+            echo "regex = '''${PROJECT_REGEX}'''"
+          } > "$RUNNER_TEMP/gitleaks.toml"
+          docker run --rm -v "$PWD:/repo" -v "$RUNNER_TEMP/gitleaks.toml:/gitleaks.toml:ro" \
+            zricethezav/gitleaks:v8.30.1 detect --source /repo --config /gitleaks.toml --redact -v
+
+  dependency-scan:
+    runs-on: ubuntu-latest
+    if: >
+      github.event_name == 'pull_request' ||
+      (github.event_name == 'push' &&
+        (github.ref == 'refs/heads/develop' || startsWith(github.ref, 'refs/heads/feature/')))
+    permissions: { contents: read, security-events: write }
+    steps:
+      - uses: actions/checkout@v7
+      # Step 1: results for the Security tab. Never fails the job (exit-code 0). SARIF is a machine format and
+      # prints no findings in the log, which is why the gate is a second step.
+      - uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          scan-type: fs
+          scan-ref: .
+          scanners: vuln
+          severity: CRITICAL,HIGH
+          ignore-unfixed: true
+          trivyignores: .trivyignore
+          exit-code: 0
+          format: sarif
+          output: trivy-fs-results.sarif
+      - if: always() && hashFiles('trivy-fs-results.sarif') != ''
+        uses: github/codeql-action/upload-sarif@v4
+        with: { sarif_file: trivy-fs-results.sarif }
+      # Step 2: the gate. Same scan, readable table, fails the job on any remaining finding.
+      - uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          scan-type: fs
+          scan-ref: .
+          scanners: vuln
+          severity: CRITICAL,HIGH
+          ignore-unfixed: true
+          trivyignores: .trivyignore
+          exit-code: 1
+          format: table
+
+  contract-lint:
+    runs-on: ubuntu-latest
+    if: >
+      github.event_name == 'pull_request' ||
+      (github.event_name == 'push' &&
+        (github.ref == 'refs/heads/develop' || startsWith(github.ref, 'refs/heads/feature/')))
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with: { node-version: "22" }
+      # Warnings fail the job: the contract has to be clean, not merely valid.
+      - run: npx --yes @stoplight/spectral-cli@6 lint --fail-severity warn docs/api/gateway.openapi.yaml docs/api/validator.openapi.yaml
+      # POC 4, Stage 1: the event contract. AsyncAPI CLI validates the document and follows its $ref into the schema.
+      - name: Event contract (AsyncAPI)
+        env:
+          SUPPRESS_NO_CONFIG_WARNING: "true"   # quiets a start-up warning of a library inside the CLI
+        run: npx --yes @asyncapi/cli@5.0.7 validate docs/api/events.asyncapi.yaml --fail-severity warn
+      # POC 4, Stage 4: usage-service's own document (what it receives and what it sends).
+      - name: Event contract of usage-service (AsyncAPI)
+        env:
+          SUPPRESS_NO_CONFIG_WARNING: "true"
+        run: npx --yes @asyncapi/cli@5.0.7 validate docs/api/usage-events.asyncapi.yaml --fail-severity warn
+      # POC 4, Stage 5: notification-service's document (what it receives, and its dead-letter topics).
+      - name: Event contract of notification-service (AsyncAPI)
+        env:
+          SUPPRESS_NO_CONFIG_WARNING: "true"
+        run: npx --yes @asyncapi/cli@5.0.7 validate docs/api/notification-events.asyncapi.yaml --fail-severity warn
+      - uses: actions/setup-python@v7
+        with: { python-version: "3.14" }
+      # Every valid-*.json must pass the schema and every invalid-*.json must fail, with date-time checked (A3).
+      - name: Event examples against the event schema
+        run: |
+          pip install -r scripts/requirements.txt
+          python scripts/check-event-examples.py
+
+  java-build-test:
+    needs: [secret-scan, dependency-scan]
+    runs-on: ubuntu-latest
+    if: >
+      github.event_name == 'pull_request' ||
+      (github.event_name == 'push' &&
+        (github.ref == 'refs/heads/develop' || startsWith(github.ref, 'refs/heads/feature/')))
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-java@v6
+        with: { distribution: temurin, java-version: "21", cache: maven }
+      - working-directory: 01-java-ingestion-service
+        run: mvn -B verify
+      - if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: jacoco-report
+          path: 01-java-ingestion-service/target/site/jacoco
+          if-no-files-found: ignore
+          
+  python-build-test:
+    needs: [secret-scan, dependency-scan]
+    runs-on: ubuntu-latest
+    if: >
+      github.event_name == 'pull_request' ||
+      (github.event_name == 'push' &&
+        (github.ref == 'refs/heads/develop' || startsWith(github.ref, 'refs/heads/feature/')))
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: smart_meter_admin
+          POSTGRES_PASSWORD: ci-only-test-password # disposable CI test value, not an actual credential
+          POSTGRES_DB: smart_meter_warehouse
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd pg_isready --health-interval 10s --health-timeout 5s --health-retries 5
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.14"
+          cache: pip                                              # reuses downloaded packages between runs
+          cache-dependency-path: 02-python-transformation-api/requirements*.txt   # the cache key now covers both files
+      - working-directory: 02-python-transformation-api
+        run: pip install -r requirements-dev.txt                 # runtime + test tools (was: requirements.txt only)
+      # Stage 7: lint, then types, then tests. The cheapest check runs first, so a slip fails in seconds.
+      # ruff reads ruff.toml in this folder: a pinned rule set, because ruff's default set grew in 0.16.
+      - name: Lint (ruff)
+        working-directory: 02-python-transformation-api
+        run: ruff check app tests
+      # A ratchet that has reached zero: POC 3 typed the models, and no error is allowed. MYPY_MAX only ever goes down.
+      - name: Type check (mypy, ratchet)
+        working-directory: 02-python-transformation-api
+        env:
+          MYPY_MAX: "0"
+        run: |
+          python -m mypy app --ignore-missing-imports > "$RUNNER_TEMP/mypy.txt" 2>&1 || true
+          cat "$RUNNER_TEMP/mypy.txt"
+          # mypy's last line says how the check ended; without it (a crash, a bad option) zero errors would mean nothing.
+          grep -Eq '^(Success: no issues found|Found [0-9]+ errors? in)' "$RUNNER_TEMP/mypy.txt" || { echo "::error::mypy did not complete its check"; exit 1; }
+          COUNT=$(grep -c ': error:' "$RUNNER_TEMP/mypy.txt" || true)
+          echo "mypy errors: $COUNT, allowed: $MYPY_MAX"
+          if [ "$COUNT" -gt "$MYPY_MAX" ]; then echo "::error::mypy reports $COUNT errors, at most $MYPY_MAX are allowed. Fix them."; exit 1; fi
+          if [ "$COUNT" -lt "$MYPY_MAX" ]; then echo "::notice::mypy reports $COUNT errors: lower MYPY_MAX to $COUNT in this pull request."; fi
+      - working-directory: 02-python-transformation-api
+        env:
+          DATABASE_URL: postgresql+psycopg://smart_meter_admin:ci-only-test-password@127.0.0.1:5432/smart_meter_warehouse # disposable CI test value, not an actual credential
+          API_SECURITY_TOKEN: ci-only-test-token # disposable CI test value, not an actual credential
+        run: pytest tests --cov=app --cov-report=term-missing --cov-report=html --cov-fail-under=92
+      - if: always()                    # upload the report even when the tests or the gate failed
+        uses: actions/upload-artifact@v7
+        with:
+          name: python-coverage-report
+          path: 02-python-transformation-api/htmlcov
+          if-no-files-found: ignore
+
+  # POC 4, Stage 4: the third service. mvn verify runs its unit, slice and Testcontainers tests and the coverage gate.
+  # GitHub's ubuntu-latest runners have Docker, so Testcontainers starts a real Kafka and PostgreSQL here as it does on
+  # the learner's machine; no services: block is needed.
+  usage-build-test:
+    needs: [secret-scan, dependency-scan]
+    runs-on: ubuntu-latest
+    if: >
+      github.event_name == 'pull_request' ||
+      (github.event_name == 'push' &&
+        (github.ref == 'refs/heads/develop' || startsWith(github.ref, 'refs/heads/feature/')))
+    steps:
+      - uses: actions/checkout@v7            # the whole repository: the tests read the contracts in docs/api
+      - uses: actions/setup-java@v6
+        with: { distribution: temurin, java-version: "21", cache: maven }
+      - working-directory: 03-java-usage-service
+        run: mvn -B verify
+      - if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: usage-jacoco-report
+          path: 03-java-usage-service/target/site/jacoco
+          if-no-files-found: ignore
+
+  # POC 4, Stage 5: the fourth service. The same three gates as python-build-test (ruff, mypy at zero, pytest with a
+  # coverage gate), with no services: block: testcontainers-python starts its own PostgreSQL and Kafka in Docker.
+  notification-build-test:
+    needs: [secret-scan, dependency-scan]
+    runs-on: ubuntu-latest
+    if: >
+      github.event_name == 'pull_request' ||
+      (github.event_name == 'push' &&
+        (github.ref == 'refs/heads/develop' || startsWith(github.ref, 'refs/heads/feature/')))
+    defaults:
+      run:
+        working-directory: 04-python-notification-service
+    steps:
+      - uses: actions/checkout@v7            # the whole repository: the contract tests read docs/api/events
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.14"
+          cache: pip
+          cache-dependency-path: 04-python-notification-service/requirements*.txt
+      - run: pip install -r requirements-dev.txt
+      - name: Lint (ruff)
+        run: ruff check app tests migrations
+      - name: Type check (mypy, no errors allowed)
+        run: python -m mypy app --ignore-missing-imports
+      - name: Tests (pytest, real PostgreSQL and Kafka in Docker)
+        run: pytest --cov=app --cov-report=term-missing --cov-report=html --cov-fail-under=90
+      - if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: notification-coverage-report
+          path: 04-python-notification-service/htmlcov
+          if-no-files-found: ignore
+
+  # Pull requests only: build each image and scan it, push nothing. A vulnerable image blocks a merge before it
+  # reaches develop. fail-fast is off so that one vulnerable image does not hide the result for the other.
+  image-scan:
+    name: image-scan (${{ matrix.image }})
+    needs: [java-build-test, python-build-test, usage-build-test, notification-build-test]
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { image: eai-java-gateway,     context: 01-java-ingestion-service }
+          - { image: eai-python-validator, context: 02-python-transformation-api }
+          - { image: eai-usage-service,    context: 03-java-usage-service }
+          - { image: eai-notification-service, context: 04-python-notification-service }
+          # POC 5, Stage 8: the fifth image, Kafka Connect with Debezium (deploy/kafka-connect), built until now only
+          # inside k8s-kind and never scanned. Its findings come from Strimzi's base image, so it has an ignore file of
+          # its own: an ID accepted there must not hide the same ID in the four service images (deploy/kafka-connect/.trivyignore).
+          - { image: eai-kafka-connect,    context: deploy/kafka-connect, ignore: deploy/kafka-connect/.trivyignore }
+    steps:
+      - uses: actions/checkout@v7
+      - run: docker build -t ${{ matrix.image }}:pr ./${{ matrix.context }}
+      - uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          image-ref: ${{ matrix.image }}:pr
+          severity: CRITICAL,HIGH
+          ignore-unfixed: true
+          trivyignores: ${{ matrix.ignore || '.trivyignore' }}   # the entry's own ignore file if it names one, else the shared one
+          exit-code: 1
+  # Starts the real stack and tests across the service boundaries. The stack is built from the pull request's own
+  # code, so a change that breaks a contract between services fails here and nowhere earlier. The .env values are
+  # random, exist only on this runner and are masked in the log.
+  # POC 4, Stage 6: the whole stack, all three Compose files: the REST path (gateway, Python service, PostgreSQL,
+  # Keycloak) and the event chain (Kafka, Kafka Connect with both connectors, the registry, usage-service,
+  # notification-service). Twenty services, nine of them one-shot jobs.
+  e2e:
+    # Start only after every service's own tests have passed: no point building a stack for broken code.
+    needs: [java-build-test, python-build-test, usage-build-test, notification-build-test]
+    runs-on: ubuntu-latest
+    timeout-minutes: 40        # a hung stack costs 40 minutes, not the default six hours (Stage 6: a bigger stack)
+    # COMPOSE_FILE: every docker compose command of this job uses the three files, as on the learner's machine.
+    # On Linux the separator is ":" (on Windows ";"). The tests' own compose() helper names the same three files.
+    env:
+      COMPOSE_FILE: docker-compose.dev.yml:docker-compose.security.yml:docker-compose.events.yml
+    # Same triggers as python-build-test (Step 1 decides whether these four lines stay).
+    if: >
+      github.event_name == 'pull_request' ||
+      (github.event_name == 'push' &&
+        (github.ref == 'refs/heads/develop' || startsWith(github.ref, 'refs/heads/feature/')))
+    steps:
+      - uses: actions/checkout@v7          # fetch the pull request's code onto the runner
+      - name: Create .env with throw-away random values
+        run: |
+          set -e                            # stop at the first failing command
+          PW=$(openssl rand -hex 16)        # 32 random hex characters
+          TOKEN=$(openssl rand -hex 24)     # 48 random hex characters
+          KCADMIN=$(openssl rand -hex 16)   # Keycloak's bootstrap admin password (never used by a test)
+          KCSECRET=$(openssl rand -hex 24)  # the shared client secret of the three realm clients (5.3)
+          DBZ=$(openssl rand -hex 16)       # POC 4, Stage 6: the three passwords docker-compose.events.yml requires:
+          USAGEPW=$(openssl rand -hex 16)   #   Debezium's database user, usage_app and notification_app. Only the
+          NOTEPW=$(openssl rand -hex 16)    #   containers use them; the tests connect as smart_meter_admin.
+          echo "::add-mask::$PW"            # replace these values with *** in every later log line
+          echo "::add-mask::$TOKEN"
+          echo "::add-mask::$KCADMIN"
+          echo "::add-mask::$KCSECRET"
+          echo "::add-mask::$DBZ"
+          echo "::add-mask::$USAGEPW"
+          echo "::add-mask::$NOTEPW"
+          printf 'POSTGRES_PASSWORD=%s\nAPI_SECURITY_TOKEN=%s\nKEYCLOAK_ADMIN_PASSWORD=%s\nKEYCLOAK_CLIENT_SECRET=%s\n' "$PW" "$TOKEN" "$KCADMIN" "$KCSECRET" > .env
+          printf 'DEBEZIUM_DB_PASSWORD=%s\nUSAGE_DB_PASSWORD=%s\nNOTIFICATION_DB_PASSWORD=%s\n' "$DBZ" "$USAGEPW" "$NOTEPW" >> .env
+          echo "POSTGRES_PASSWORD=$PW" >> "$GITHUB_ENV"              # visible to later steps: the test process and
+          echo "API_SECURITY_TOKEN=$TOKEN" >> "$GITHUB_ENV"          # the Schemathesis and token steps
+          echo "KEYCLOAK_CLIENT_SECRET=$KCSECRET" >> "$GITHUB_ENV"
+      - name: Start the stack and wait until every service is healthy
+        run: |
+          docker compose version
+          # Builds four images and starts twenty services; --wait also waits for the one-shot jobs through their
+          # dependents (Stage 5). 600 s: Kafka Connect alone needs about a minute after Kafka is healthy.
+          docker compose up -d --build --wait --wait-timeout 600
+          docker compose ps -a --format 'table {{.Service}}\t{{.Status}}'
+      - uses: actions/setup-python@v7       # a Python for the test process (the services run in containers)
+        with:
+          python-version: "3.14"
+          cache: pip                         # cache downloaded packages between runs
+          cache-dependency-path: e2e/requirements.txt    # the cache key is the hash of this file
+      - run: pip install -r e2e/requirements.txt
+      - name: End-to-end tests
+        run: python -m pytest e2e            # from the repository root; support.py defaults to 127.0.0.1
+      # Blocking since Stage 7 (docs/api/README.md, "CI gates on the contracts"): any Schemathesis report fails the job.
+      # Two separate steps: each step runs under bash -e, so findings in a first run would stop a second run in the
+      # same step. --continue-on-failure: keep generating cases for an operation after its first failure.
+      - name: Schemathesis against the Python contract
+        run: >
+          docker run --rm --network host -v "$PWD:/w" schemathesis/schemathesis:4.31.1
+          run /w/docs/api/validator.openapi.yaml --url http://127.0.0.1:8082
+          -H "X-EAI-TOKEN: $API_SECURITY_TOKEN" --checks all --continue-on-failure
+      # The gateway contract requires a bearer token (5.14). A step of its own, so that the token is fetched just
+      # before the run that needs it (tokens live 300 s; the run takes about ten), masked, and passed on through
+      # GITHUB_ENV. GitHub runs bash with -e and pipefail, so a failed curl or a body without a token fails the step.
+      - name: Token for the gateway contract run
+        run: |
+          GW_TOKEN=$(curl -sS -d grant_type=client_credentials -d client_id=ingest-client -d "client_secret=$KEYCLOAK_CLIENT_SECRET" http://127.0.0.1:8180/realms/eai/protocol/openid-connect/token | python3 -c 'import sys,json; print(json.load(sys.stdin)["access_token"])')
+          echo "::add-mask::$GW_TOKEN"
+          echo "GW_TOKEN=$GW_TOKEN" >> "$GITHUB_ENV"
+      # One check is switched off, by name, with its reason (D47, accepted by design in Stage 6): Tomcat refuses TRACE
+      # with 400 before Spring runs, so unsupported_method can never pass here, and production edges block TRACE.
+      # Every other check of --checks all stays on.
+      - name: Schemathesis against the gateway contract
+        run: >
+          docker run --rm --network host -v "$PWD:/w" schemathesis/schemathesis:4.31.1
+          run /w/docs/api/gateway.openapi.yaml --url http://127.0.0.1:8081
+          -H "Authorization: Bearer $GW_TOKEN" --checks all --exclude-checks unsupported_method --continue-on-failure
+      # POC 4, Stage 6: the event pipeline after everything above has run (the suite and both Schemathesis runs put
+      # hundreds of batches through it). Fails the job if a connector is not RUNNING, or if a consumer group with
+      # members has not processed everything within 120 s: a consumer that is stuck, or that died quietly while
+      # its HTTP side kept answering. Dead letters are reported, not judged: Schemathesis sends readings outside the
+      # voltage band in grid zones nobody registered, which notification-service rightly dead-letters (Stage 5).
+      # --summary writes the same report as tables on the run's summary page.
+      - name: Event pipeline (connectors, consumer lag, dead letters)
+        if: success() || failure()           # also after a failed test: the report helps to find why
+        run: python scripts/kafka_lag.py --wait-zero 120 --summary "$GITHUB_STEP_SUMMARY"
+      - name: Service logs (on failure)
+        if: failure()                        # only after an earlier, non-advisory step failed
+        run: |
+          docker compose ps -a
+          docker compose logs --no-color --tail 200
+      - name: Tear the stack down
+        if: always()                         # even after a failure or a cancellation
+        run: docker compose down -v
+
+  # POC 5, Stage 7: the Helm chart checked without a cluster, in well under a minute. helm template renders the chart
+  # exactly as an install would, but asks no cluster; --api-versions tells it which extra resource kinds to assume, so
+  # the monitoring templates (which check for the Prometheus Operator's kinds first) are rendered and checked too.
+  chart-check:
+    runs-on: ubuntu-latest
+    if: >
+      github.event_name == 'pull_request' ||
+      (github.event_name == 'push' &&
+        (github.ref == 'refs/heads/develop' || startsWith(github.ref, 'refs/heads/feature/')))
+    env:
+      HELM_VERSION: v4.3.0                                        # the laptop's Helm; pinned, so a new release cannot
+      PROMETHEUS_IMAGE: quay.io/prometheus/prometheus:v3.16.0     # change a result. promtool ships in Prometheus' image
+    steps:
+      - uses: actions/checkout@v7
+      # The runner image has a Helm of its own, updated weekly by GitHub; the pinned one goes first on PATH.
+      - name: Helm ${{ env.HELM_VERSION }}
+        run: |
+          curl -fsSL "https://get.helm.sh/helm-${HELM_VERSION}-linux-amd64.tar.gz" | tar -xz -C "$RUNNER_TEMP" linux-amd64/helm
+          echo "$RUNNER_TEMP/linux-amd64" >> "$GITHUB_PATH"
+      - name: helm lint
+        run: helm lint deploy/helm/eai -f deploy/helm/eai/values-kind.yaml --set image.tag=lint
+      - name: Render the chart, monitoring kinds included
+        run: |
+          helm template eai deploy/helm/eai -n eai -f deploy/helm/eai/values-kind.yaml --set image.tag=render \
+            --api-versions monitoring.coreos.com/v1/PodMonitor --api-versions monitoring.coreos.com/v1/PrometheusRule \
+            > "$RUNNER_TEMP/rendered.yaml"
+          grep '^kind: ' "$RUNNER_TEMP/rendered.yaml" | sort | uniq -c        # what was rendered, counted by kind
+      # promtool reads a plain rules file ({groups: [...]}), not a Kubernetes object: the PrometheusRule's spec.groups
+      # are written to rules.yaml beside a copy of the unit tests, which name that file. PyYAML is part of the
+      # runner's system Python.
+      - name: Alert rules (promtool check rules, promtool test rules)
+        run: |
+          mkdir -p "$RUNNER_TEMP/rules"
+          python3 - "$RUNNER_TEMP/rendered.yaml" "$RUNNER_TEMP/rules/rules.yaml" <<'PY'
+          import sys, yaml
+          docs = [d for d in yaml.safe_load_all(open(sys.argv[1])) if d]
+          rules = [d for d in docs if d.get("kind") == "PrometheusRule"]
+          assert rules, "the chart rendered no PrometheusRule"
+          yaml.safe_dump({"groups": [g for r in rules for g in r["spec"]["groups"]]}, open(sys.argv[2], "w"))
+          PY
+          cp deploy/monitoring/eai-alerts.test.yaml "$RUNNER_TEMP/rules/"
+          # check: valid PromQL and a valid rules file. test: each alert fires, and stays quiet, when the tests say.
+          docker run --rm --entrypoint promtool -v "$RUNNER_TEMP/rules:/r:ro" -w /r "$PROMETHEUS_IMAGE" check rules rules.yaml
+          docker run --rm --entrypoint promtool -v "$RUNNER_TEMP/rules:/r:ro" -w /r "$PROMETHEUS_IMAGE" test rules eai-alerts.test.yaml
+      # Helm reads only files inside the chart folder, so the chart holds copies of ten repository files (Stage 4).
+      # scripts\k8s-helm.ps1 compares them on the laptop before every deploy; this step makes the same comparison a gate.
+      - name: The chart's copies of repository files match the originals
+        run: |
+          rc=0
+          for f in keycloak/eai-realm.json debezium/setup-db.sql debezium/setup-usage-db.sql \
+                   03-java-usage-service/setup/create-database.sql 04-python-notification-service/setup/create-database.sql \
+                   scripts/outbox-clean-up.sql scripts/event-schemas.py docs/api/events/readings-stored.schema.json \
+                   docs/api/events/voltage-excursion-detected.schema.json docs/api/events/usage-threshold-exceeded.schema.json; do
+            if cmp -s "$f" "deploy/helm/eai/files/$f"; then echo "same       $f"
+            else echo "::error::deploy/helm/eai/files/$f differs from $f (scripts\k8s-helm.ps1 -SyncFiles copies it)"; rc=1; fi
+          done
+          exit $rc
+
+  # POC 5, Stage 7: the whole backend on a throwaway Kubernetes cluster, built on this runner and gone when the job
+  # ends. The same kind configuration file as the laptop (three nodes, Kubernetes 1.36.4), the same registry pattern,
+  # the same chart and values-kind.yaml, the same health check (scripts/k8s-drill.ps1 -Check, under PowerShell 7) and
+  # the same e2e suite. What it proves that nothing else does: the chart installs into an EMPTY cluster (the laptop's
+  # release was adopted from running objects in Stage 4). Measured in the Stage 7 pre-check: about 10 minutes, peak
+  # about 5 GB of the runner's 16 GB.
+  k8s-kind:
+    needs: [chart-check, java-build-test, python-build-test, usage-build-test, notification-build-test]
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    if: >
+      github.event_name == 'pull_request' ||
+      (github.event_name == 'push' &&
+        (github.ref == 'refs/heads/develop' || startsWith(github.ref, 'refs/heads/feature/')))
+    env:
+      KIND_VERSION: v0.33.0           # the laptop's versions (POC 5 tracker); the runner image's own copies change weekly
+      KUBECTL_VERSION: v1.36.1
+      HELM_VERSION: v4.3.0
+      STRIMZI_VERSION: 1.3.1          # as scripts/k8s-strimzi.ps1
+      REGISTRY_PORT: "5001"           # values-kind.yaml names localhost:5001
+    steps:
+      - uses: actions/checkout@v7
+      - name: Pinned kind, kubectl and helm
+        run: |
+          set -euo pipefail
+          B="$RUNNER_TEMP/bin"; mkdir -p "$B"
+          curl -fsSL -o "$B/kind" "https://github.com/kubernetes-sigs/kind/releases/download/${KIND_VERSION}/kind-linux-amd64"
+          curl -fsSL -o "$B/kubectl" "https://dl.k8s.io/release/${KUBECTL_VERSION}/bin/linux/amd64/kubectl"
+          curl -fsSL "https://get.helm.sh/helm-${HELM_VERSION}-linux-amd64.tar.gz" | tar -xz -C "$RUNNER_TEMP" linux-amd64/helm
+          mv "$RUNNER_TEMP/linux-amd64/helm" "$B/helm"
+          chmod +x "$B"/*
+          echo "$B" >> "$GITHUB_PATH"
+          echo "STARTED=$(date +%s)" >> "$GITHUB_ENV"                # for the timings on the summary page
+      # scripts/kind-up.ps1 in bash: the registry container, the cluster, each node told where localhost:5001 is.
+      - name: kind cluster and its registry
+        run: |
+          set -euo pipefail
+          docker run -d --restart=always -p "127.0.0.1:${REGISTRY_PORT}:5000" --name eai-registry registry:2
+          kind create cluster --config deploy/kind/kind-config.yaml --wait 300s
+          for n in $(kind get nodes --name eai); do
+            docker exec "$n" mkdir -p "/etc/containerd/certs.d/localhost:${REGISTRY_PORT}"
+            printf '[host."http://eai-registry:5000"]\n' | docker exec -i "$n" cp /dev/stdin "/etc/containerd/certs.d/localhost:${REGISTRY_PORT}/hosts.toml"
+          done
+          docker network connect kind eai-registry
+          kubectl --context kind-eai get nodes
+          echo "cluster $(( $(date +%s) - STARTED ))" >> "$RUNNER_TEMP/times.txt"
+      - name: Strimzi operator
+        run: |
+          set -euo pipefail
+          kubectl --context kind-eai create namespace strimzi
+          kubectl --context kind-eai create namespace eai
+          helm upgrade --install strimzi oci://quay.io/strimzi-helm/strimzi-kafka-operator --version "$STRIMZI_VERSION" \
+            --kube-context kind-eai -n strimzi --set 'watchNamespaces={eai}' --wait --timeout 5m
+      # scripts/k8s-images.ps1 in bash. A clean checkout, so the tag is the plain short SHA. The images go to the
+      # registry on this runner only; nothing is published.
+      - name: Build and push the five images
+        run: |
+          set -euo pipefail
+          TAG=$(git rev-parse --short HEAD)
+          echo "TAG=$TAG" >> "$GITHUB_ENV"
+          for pair in eai-java-gateway:01-java-ingestion-service eai-python-validator:02-python-transformation-api \
+                      eai-kafka-connect:deploy/kafka-connect eai-usage-service:03-java-usage-service \
+                      eai-notification-service:04-python-notification-service; do
+            name=${pair%%:*}; dir=${pair#*:}
+            docker build -q -t "localhost:${REGISTRY_PORT}/$name:$TAG" "$dir"
+            docker push -q "localhost:${REGISTRY_PORT}/$name:$TAG"
+          done
+          echo "images $(( $(date +%s) - STARTED ))" >> "$RUNNER_TEMP/times.txt"
+      # The same throw-away values as the e2e job: random, only on this runner, masked in the log.
+      - name: .env with throw-away random values, and the Secret
+        run: |
+          set -euo pipefail
+          gen() { openssl rand -hex "$1"; }
+          PW=$(gen 16); TOKEN=$(gen 24); KCADMIN=$(gen 16); KCSECRET=$(gen 24); DBZ=$(gen 16); USAGEPW=$(gen 16); NOTEPW=$(gen 16)
+          for v in "$PW" "$TOKEN" "$KCADMIN" "$KCSECRET" "$DBZ" "$USAGEPW" "$NOTEPW"; do echo "::add-mask::$v"; done
+          printf 'POSTGRES_PASSWORD=%s\nAPI_SECURITY_TOKEN=%s\nKEYCLOAK_ADMIN_PASSWORD=%s\nKEYCLOAK_CLIENT_SECRET=%s\nDEBEZIUM_DB_PASSWORD=%s\nUSAGE_DB_PASSWORD=%s\nNOTIFICATION_DB_PASSWORD=%s\n' \
+            "$PW" "$TOKEN" "$KCADMIN" "$KCSECRET" "$DBZ" "$USAGEPW" "$NOTEPW" > .env
+          { echo "POSTGRES_PASSWORD=$PW"; echo "API_SECURITY_TOKEN=$TOKEN"; echo "KEYCLOAK_CLIENT_SECRET=$KCSECRET"; } >> "$GITHUB_ENV"
+          kubectl --context kind-eai -n eai create secret generic eai-secrets --from-env-file=.env
+      # A first install, as scripts/k8s-helm.ps1 does it: no --wait (the hooks must run before the services can be
+      # ready, Stage 4), then the same waits as that script's step 6.
+      - name: helm install eai into the empty cluster
+        run: |
+          set -euo pipefail
+          helm install eai deploy/helm/eai -n eai --kube-context kind-eai -f deploy/helm/eai/values-kind.yaml \
+            --set-string image.tag="$TAG" --timeout 15m
+          k="kubectl --context kind-eai -n eai"
+          $k rollout status statefulset/postgres-db --timeout=300s
+          for d in keycloak python-validator java-gateway schema-registry usage-service notification-service; do
+            $k rollout status deployment/$d --timeout=600s
+          done
+          $k wait kafka/eai kafkaconnect/eai-connect --for=condition=Ready --timeout=600s
+          $k wait kafkaconnector --all --for=condition=Ready --timeout=300s
+          echo "install $(( $(date +%s) - STARTED ))" >> "$RUNNER_TEMP/times.txt"
+      # The deploy gate: the laptop's own health check (Stage 6), unchanged, under PowerShell 7, which the runner has.
+      # It fails the job if any workload, pod, Job, Kafka resource or connector is unhealthy, or if a replica count
+      # differs from the chart's.
+      - name: Health check (scripts/k8s-drill.ps1 -Check)
+        run: pwsh -NoProfile -File scripts/k8s-drill.ps1 -Check
+      - uses: actions/setup-python@v7
+        with: { python-version: "3.14", cache: pip, cache-dependency-path: e2e/requirements.txt }
+      # The laptop's nine addresses (scripts/k8s-forward.ps1), as background port-forwards, then the suite the laptop
+      # runs against the cluster: everything except the resilience tests, which stop Compose services by name.
+      - name: e2e suite through port-forwards, then the pipeline report
+        run: |
+          set -euo pipefail
+          pip install -q -r e2e/requirements.txt
+          for f in service/java-gateway:8081:8081 service/python-validator:8082:8082 service/keycloak:8180:8080 \
+                   service/postgres-db:5432:5432 service/eai-connect-connect-api:8083:8083 service/schema-registry:8085:8080 \
+                   pod/eai-dual-role-0:9092:9094 service/usage-service:8084:8084 service/notification-service:8087:8087; do
+            nohup kubectl --context kind-eai -n eai port-forward "${f%%:*}" "${f#*:}" --address 127.0.0.1 > /dev/null 2>&1 &
+          done
+          sleep 5
+          python -m pytest e2e -m "not resilience"
+          python scripts/kafka_lag.py --wait-zero 120 --summary "$GITHUB_STEP_SUMMARY"
+          echo "e2e $(( $(date +%s) - STARTED ))" >> "$RUNNER_TEMP/times.txt"
+      # An upgrade with nothing changed must replace no service pod: the checksum annotations (Stage 4) at work. The
+      # hook Jobs run again (pre-upgrade), so their pods are left out of the comparison.
+      - name: helm upgrade with nothing changed replaces no service pod
+        run: |
+          set -euo pipefail
+          k="kubectl --context kind-eai -n eai"
+          $k get pods -o name | grep -Ev 'setup|migrate|register' | sort > "$RUNNER_TEMP/before.txt"
+          helm upgrade eai deploy/helm/eai -n eai --kube-context kind-eai -f deploy/helm/eai/values-kind.yaml \
+            --set-string image.tag="$TAG" --wait --timeout 15m
+          $k get pods -o name | grep -Ev 'setup|migrate|register' | sort > "$RUNNER_TEMP/after.txt"
+          diff "$RUNNER_TEMP/before.txt" "$RUNNER_TEMP/after.txt" || { echo "::error::service pods were replaced by an upgrade that changed nothing"; exit 1; }
+          pwsh -NoProfile -File scripts/k8s-drill.ps1 -Check
+      - name: Diagnostics (on failure)
+        if: failure()
+        run: |
+          k="kubectl --context kind-eai -n eai"
+          $k get all,jobs,pvc,kafka,kafkaconnect,kafkaconnector -o wide || true
+          $k get events --field-selector type=Warning --sort-by=.lastTimestamp || true
+          for p in $($k get pods --no-headers 2>/dev/null | awk '$3!="Running" && $3!="Completed"{print $1}'); do
+            echo "===== $p"; $k describe pod "$p" | tail -40; $k logs "$p" --all-containers --tail=80
+          done
+          helm history eai -n eai --kube-context kind-eai || true
+      # Time and memory on the run's summary page, so a slow or growing stack is visible in every run.
+      - name: Time and memory used
+        if: always()
+        run: |
+          {
+            echo '### k8s-kind: seconds since the job started'; echo '```'; cat "$RUNNER_TEMP/times.txt" 2>/dev/null; echo '```'
+            echo '### Memory'; echo '```'; free -m; docker stats --no-stream --format 'table {{.Name}}\t{{.MemUsage}}'; echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

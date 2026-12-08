@@ -1,0 +1,35 @@
+{{- /*
+Stage 5: tells Prometheus which pods to scrape. A PodMonitor is a resource kind added by the Prometheus Operator
+(installed with the monitoring stack, scripts\k8s-monitoring.ps1): the operator reads it and writes the matching
+scrape settings into Prometheus' configuration. Adding a service to monitoring is one more such file, never an edit
+of Prometheus itself.
+This one picks the pods Strimzi makes for the Kafka resource (the broker and the Kafka Exporter) and for KafkaConnect,
+and scrapes their port named tcp-prometheus (9404), where Strimzi publishes metrics.
+.Capabilities.APIVersions.Has: written only when the cluster knows the PodMonitor kind, so the chart still installs on a
+cluster without the monitoring stack (and "helm template", which has no cluster, leaves it out).
+*/}}
+{{- if and .Values.monitoring.enabled (.Capabilities.APIVersions.Has "monitoring.coreos.com/v1/PodMonitor") }}
+apiVersion: monitoring.coreos.com/v1
+kind: PodMonitor
+metadata:
+  name: eai-kafka
+  labels:
+    {{- include "eai.labels" (dict "ctx" $ "app" "kafka") | nindent 4 }}
+spec:
+  namespaceSelector:
+    matchNames: [{{ .Release.Namespace }}]
+  selector:
+    matchExpressions:
+      - key: strimzi.io/kind               # the label Strimzi puts on every pod it makes
+        operator: In
+        values: [Kafka, KafkaConnect]
+  podMetricsEndpoints:
+    - port: tcp-prometheus                 # the port's name, not its number: Strimzi names it on each pod
+      path: /metrics
+      interval: 30s
+      relabelings:
+        # Copy Strimzi's name label (eai-kafka, eai-kafka-exporter, eai-connect-connect) onto every metric, so a query
+        # can tell the broker's numbers from the exporter's.
+        - sourceLabels: [__meta_kubernetes_pod_label_strimzi_io_name]
+          targetLabel: strimzi_name
+{{- end }}

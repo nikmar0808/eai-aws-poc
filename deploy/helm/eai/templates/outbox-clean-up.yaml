@@ -1,0 +1,63 @@
+{{- /*
+The nightly outbox clean-up, as Stage 3's deploy\k8s\outbox-clean-up.yaml, with its SQL ConfigMap (made by the
+deploy script in Stage 3, from a copy of scripts\outbox-clean-up.sql in the chart now). An ordinary object, not a
+hook: the CronJob must simply exist; Kubernetes starts its Jobs at the scheduled time.
+*/}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: outbox-clean-up-sql
+  labels:
+    {{- include "eai.labels" (dict "ctx" $ "app" "outbox-clean-up") | nindent 4 }}
+data:
+  {{- (.Files.Glob "files/scripts/outbox-clean-up.sql").AsConfig | nindent 2 }}
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: outbox-clean-up
+  labels:
+    {{- include "eai.labels" (dict "ctx" $ "app" "outbox-clean-up") | nindent 4 }}
+spec:
+  schedule: {{ .Values.outboxCleanUp.schedule | quote }}
+  timeZone: {{ .Values.timezone }}
+  suspend: {{ .Values.outboxCleanUp.suspend }}
+  concurrencyPolicy: Forbid
+  startingDeadlineSeconds: 3600
+  successfulJobsHistoryLimit: 1
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 2
+      template:
+        metadata:
+          labels:
+            {{- include "eai.podLabels" (dict "app" "outbox-clean-up") | nindent 12 }}
+        spec:
+          restartPolicy: Never
+          containers:
+            - name: psql
+              image: {{ .Values.publicImages.postgres }}
+              env:
+                - name: PGHOST
+                  value: postgres-db
+                - name: PGUSER
+                  value: smart_meter_admin
+                - name: PGPASSWORD
+                  valueFrom:
+                    secretKeyRef: { name: {{ .Values.secretName }}, key: POSTGRES_PASSWORD }
+              command:
+                - sh
+                - -c
+                - 'for db in smart_meter_warehouse usage; do echo "== $db"; psql -v ON_ERROR_STOP=1 -d "$db" -f /scripts/outbox-clean-up.sql || exit 1; done'
+              volumeMounts:
+                - name: sql
+                  mountPath: /scripts
+                  readOnly: true
+              resources:
+                requests: { memory: 32Mi, cpu: 50m }
+                limits: { memory: 128Mi }
+          volumes:
+            - name: sql
+              configMap:
+                name: outbox-clean-up-sql

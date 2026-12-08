@@ -1,0 +1,7 @@
+{
+  "event_id": "2d9e4a0c-5f63-4b80-9c34-7e8f9a0b1c2d",
+  "occurred_at": "2026-11-25T04:30:12Z",
+  "grid_zone": "SOUTH-01",
+  "meter_id": "MTR-0001",
+  "readings": [ { "timestamp": "2026-11-25T00:15:00Z", "voltage": 199.5 } ]
+}

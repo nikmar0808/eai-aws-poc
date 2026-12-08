@@ -1,0 +1,8 @@
+{
+  "event_id": "61d28e40-93a7-4fc4-9078-1c2d3e4f5061",
+  "occurred_at": "2026-11-25T04:30:12Z",
+  "grid_zone": "SOUTH-01",
+  "meter_id": "MTR-0001",
+  "band": { "min_voltage": 207.0, "max_voltage": 253.0 },
+  "readings": [ { "timestamp": "2026-11-25T00:15:00", "voltage": 199.5 } ]
+}

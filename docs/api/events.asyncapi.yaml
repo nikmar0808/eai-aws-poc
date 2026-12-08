@@ -1,0 +1,153 @@
+asyncapi: 3.0.0
+info:
+  title: EAI meter-reading events
+  version: 1.1.0
+  description: |
+    Events published by python-validator after it stores meter readings. Written first (contract-first), like the
+    REST contracts beside this file. Each payload's JSON Schema is also registered in the schema registry under
+    default/<topic>-value, where its BACKWARD compatibility rule refuses a breaking change.
+
+    Two event types, one per business fact, each on a topic of its own (POC 4, Stage 2b):
+      ReadingsStored            every batch that stored at least one reading
+      VoltageExcursionDetected  a batch in which a stored reading's voltage is outside 207-253 V
+    A batch can produce both. They are written in the readings' own transaction, so both exist once it commits,
+    but they are separate messages on separate topics, with separate keys: a consumer must not expect to read them
+    together or in a given order.
+
+    The events leave the service through a transactional outbox, and Debezium publishes them to Kafka. Delivery is
+    at least once, so consumers must skip an event_id they have seen.
+  contact:
+    name: eai-backend-poc
+    url: https://github.com/nikmar0808/eai-backend-poc
+defaultContentType: application/json
+
+servers:
+  local:
+    host: 127.0.0.1:9092
+    protocol: kafka
+    description: The single local broker of docker-compose.events.yml (HOST listener). No security, development only.
+
+channels:
+  meterReadingsStored:
+    address: meter-readings-stored
+    title: Meter readings stored
+    description: One event per stored batch. Key = meter_id, so one meter's events stay in order.
+    messages:
+      readingsStored:
+        $ref: '#/components/messages/ReadingsStored'
+    bindings:
+      kafka:
+        topic: meter-readings-stored
+        partitions: 3
+        replicas: 1
+        topicConfiguration:
+          retention.ms: 604800000
+          cleanup.policy: [delete]
+        bindingVersion: 0.5.0
+  gridAlerts:
+    address: grid-alerts
+    title: Grid alerts
+    description: |
+      One event per stored batch with at least one reading outside the safe voltage band. Key = grid_zone, so one
+      zone's alerts stay in order for grid operations, whichever meters raised them.
+    messages:
+      voltageExcursionDetected:
+        $ref: '#/components/messages/VoltageExcursionDetected'
+    bindings:
+      kafka:
+        topic: grid-alerts
+        partitions: 3
+        replicas: 1
+        topicConfiguration:
+          retention.ms: 604800000
+          cleanup.policy: [delete]
+        bindingVersion: 0.5.0
+
+operations:
+  publishReadingsStored:
+    action: send
+    title: Publish readings stored
+    summary: python-validator announces readings it has just stored. Duplicates and repeated requests publish nothing.
+    channel:
+      $ref: '#/channels/meterReadingsStored'
+    messages:
+      - $ref: '#/channels/meterReadingsStored/messages/readingsStored'
+  publishVoltageExcursionDetected:
+    action: send
+    title: Publish voltage excursion detected
+    summary: python-validator announces stored readings whose voltage is outside the safe band, in the same transaction.
+    channel:
+      $ref: '#/channels/gridAlerts'
+    messages:
+      - $ref: '#/channels/gridAlerts/messages/voltageExcursionDetected'
+
+components:
+  messages:
+    ReadingsStored:
+      name: ReadingsStored
+      title: Readings stored
+      summary: A batch of readings for one meter, exactly as stored.
+      contentType: application/json
+      headers:
+        type: object
+        required: [id, type]
+        properties:
+          id:
+            type: string
+            description: The event_id again, set by the outbox router, so a consumer can skip a repeat without parsing the body.
+          type:
+            type: string
+            const: ReadingsStored
+      payload:
+        $ref: './events/readings-stored.schema.json'
+      bindings:
+        kafka:
+          key:
+            type: string
+            description: The meter_id.
+          bindingVersion: 0.5.0
+      examples:
+        - name: two-readings
+          summary: Two readings, one without a voltage
+          payload:
+            event_id: 6f1c2d4e-8a7b-4c3d-9e1f-2a3b4c5d6e7f
+            occurred_at: '2026-11-25T04:30:12.345Z'
+            meter_id: MTR-0001
+            grid_zone: SOUTH-01
+            readings:
+              - { timestamp: '2026-11-25T00:00:00Z', kwh_value: 1.5, voltage: 231.0 }
+              - { timestamp: '2026-11-25T00:15:00Z', kwh_value: 1.2, voltage: null }
+    VoltageExcursionDetected:
+      name: VoltageExcursionDetected
+      title: Voltage excursion detected
+      summary: The stored readings of one batch whose voltage is outside the safe band, with the band itself.
+      contentType: application/json
+      headers:
+        type: object
+        required: [id, type]
+        properties:
+          id:
+            type: string
+            description: The event_id again, set by the outbox router.
+          type:
+            type: string
+            const: VoltageExcursionDetected
+      payload:
+        $ref: './events/voltage-excursion-detected.schema.json'
+      bindings:
+        kafka:
+          key:
+            type: string
+            description: The grid_zone.
+          bindingVersion: 0.5.0
+      examples:
+        - name: one-low-reading
+          summary: One reading below the band
+          payload:
+            event_id: 0b7c2e8a-3d41-4f6e-9a12-5c6d7e8f9a0b
+            occurred_at: '2026-11-25T04:30:12.345678Z'
+            grid_zone: SOUTH-01
+            meter_id: MTR-0001
+            band: { min_voltage: 207.0, max_voltage: 253.0 }
+            readings:
+              - { timestamp: '2026-11-25T00:15:00Z', voltage: 199.5 }

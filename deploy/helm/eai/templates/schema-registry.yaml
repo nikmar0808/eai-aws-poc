@@ -1,0 +1,56 @@
+{{- /*
+Apicurio Registry as a Deployment and Service, as Stage 2's deploy\k8s\schema-registry.yaml. Its storage is in
+memory: after a restart it is empty until the schema-register Job (a hook, templates\hooks\) runs again.
+*/}}
+apiVersion: v1
+kind: Service
+metadata:
+  name: schema-registry
+  labels:
+    {{- include "eai.labels" (dict "ctx" $ "app" "schema-registry") | nindent 4 }}
+spec:
+  selector:
+    app: schema-registry
+  ports:
+    - name: http
+      port: 8080
+      targetPort: 8080
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: schema-registry
+  labels:
+    {{- include "eai.labels" (dict "ctx" $ "app" "schema-registry") | nindent 4 }}
+spec:
+  replicas: 1                          # in-memory storage: two copies would each hold their own schemas
+  selector:
+    matchLabels:
+      app: schema-registry
+  template:
+    metadata:
+      labels:
+        {{- include "eai.podLabels" (dict "app" "schema-registry") | nindent 8 }}
+    spec:
+      containers:
+        - name: registry
+          image: {{ .Values.publicImages.schemaRegistry }}
+          ports:
+            - containerPort: 8080
+          env:
+            - name: TZ
+              valueFrom:
+                configMapKeyRef: { name: eai-config, key: TZ }
+          startupProbe:
+            httpGet: { path: /apis/registry/v3/system/info, port: 8080 }
+            periodSeconds: 5
+            failureThreshold: 24
+          readinessProbe:
+            httpGet: { path: /apis/registry/v3/system/info, port: 8080 }
+            periodSeconds: 10
+          livenessProbe:
+            httpGet: { path: /apis/registry/v3/system/info, port: 8080 }
+            periodSeconds: 20
+            failureThreshold: 3
+          resources:
+            {{- toYaml .Values.schemaRegistry.resources | nindent 12 }}

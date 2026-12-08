@@ -1,0 +1,87 @@
+{{- /*
+python-validator as a Deployment of two copies and its Service, as Stage 1's deploy\k8s\python-validator.yaml.
+New in Stage 4: the image tag from the values, the checksum annotations, and an init container that waits until the
+migrations Job (db-migrate, a Helm hook) has created the tables. In Stages 1 to 3 the deploy script kept that order
+by waiting for the Job before applying this file; with one "helm install" every object is sent at once, so the pod
+itself must wait.
+*/}}
+apiVersion: v1
+kind: Service
+metadata:
+  name: python-validator
+  labels:
+    {{- include "eai.labels" (dict "ctx" $ "app" "python-validator") | nindent 4 }}
+spec:
+  selector:
+    app: python-validator
+  ports:
+    - name: http
+      port: 8082
+      targetPort: 8082
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: python-validator
+  labels:
+    {{- include "eai.labels" (dict "ctx" $ "app" "python-validator") | nindent 4 }}
+spec:
+  replicas: {{ .Values.pythonValidator.replicas }}
+  selector:
+    matchLabels:
+      app: python-validator
+  template:
+    metadata:
+      labels:
+        {{- include "eai.podLabels" (dict "app" "python-validator") | nindent 8 }}
+      annotations:
+        checksum/config: {{ include "eai.configChecksum" $ | quote }}
+        checksum/secrets: {{ include "eai.secretChecksum" $ | quote }}
+    spec:
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app: python-validator
+          matchLabelKeys:
+            - pod-template-hash
+      initContainers:
+        # Waits until Alembic's own table exists, which the first migration run creates. "select 1 from" fails while
+        # the table is missing, so the loop goes on; once it succeeds, the main container starts.
+        {{- include "eai.waitFor" (dict "ctx" $ "name" "wait-for-migrations" "check" "psql -tAc 'select 1 from alembic_version' >/dev/null 2>&1" "env" (list
+              (dict "name" "PGUSER" "value" "smart_meter_admin")
+              (dict "name" "PGDATABASE" "value" "smart_meter_warehouse")
+              (dict "name" "PGPASSWORD" "valueFrom" (dict "secretKeyRef" (dict "name" .Values.secretName "key" "POSTGRES_PASSWORD"))))) | nindent 8 }}
+      containers:
+        - name: python-validator
+          image: {{ include "eai.image" (dict "ctx" $ "name" "eai-python-validator") }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          ports:
+            - name: http
+              containerPort: 8082
+          env:
+            - name: API_SECURITY_TOKEN
+              valueFrom:
+                secretKeyRef: { name: {{ .Values.secretName }}, key: API_SECURITY_TOKEN }
+            - name: POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef: { name: {{ .Values.secretName }}, key: POSTGRES_PASSWORD }
+            - name: DATABASE_URL
+              value: postgresql+psycopg://smart_meter_admin:$(POSTGRES_PASSWORD)@postgres-db:5432/smart_meter_warehouse
+            - name: TZ
+              valueFrom:
+                configMapKeyRef: { name: eai-config, key: TZ }
+          readinessProbe:
+            httpGet: { path: /health, port: http }
+            initialDelaySeconds: 3
+            periodSeconds: 10
+            timeoutSeconds: 3
+          livenessProbe:
+            httpGet: { path: /, port: http }
+            periodSeconds: 20
+            timeoutSeconds: 3
+            failureThreshold: 3
+          resources:
+            {{- toYaml .Values.pythonValidator.resources | nindent 12 }}

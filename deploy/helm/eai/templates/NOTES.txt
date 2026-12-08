@@ -1,0 +1,6 @@
+Release {{ .Release.Name }} (chart {{ .Chart.Name }} {{ .Chart.Version }}), revision {{ .Release.Revision }}, namespace {{ .Release.Namespace }}.
+Images: {{ .Values.image.registry }}/eai-*:{{ .Values.image.tag }}
+
+What runs:     kubectl -n {{ .Release.Namespace }} get pods,kafka,kafkaconnector,cronjob
+Revisions:     helm -n {{ .Release.Namespace }} history {{ .Release.Name }}
+From the laptop (127.0.0.1 ports as with Compose): powershell -ExecutionPolicy Bypass -File scripts\k8s-forward.ps1

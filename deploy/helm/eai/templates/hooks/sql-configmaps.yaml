@@ -1,0 +1,62 @@
+{{- /*
+The files the hook Jobs run (SQL scripts, the schema script and the schemas), as ConfigMaps. Copies of the repository
+files under files\ (scripts\k8s-helm.ps1 checks they still match the originals).
+Why these ConfigMaps are hooks themselves: at an upgrade, the Jobs run as pre-upgrade hooks, BEFORE Helm applies the
+release's ordinary objects. An ordinary ConfigMap would still hold the previous version of a changed SQL file at that
+moment. As hooks with a lower weight (-10) than the Jobs, they are made again, with the new content, just before them.
+*/}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: debezium-setup-sql
+  labels:
+    {{- include "eai.labels" (dict "ctx" $ "app" "debezium-db-setup") | nindent 4 }}
+  annotations:
+    {{- include "eai.hook" "-10" | nindent 4 }}
+data:
+  {{- (.Files.Glob "files/debezium/setup-db.sql").AsConfig | nindent 2 }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: debezium-usage-sql
+  labels:
+    {{- include "eai.labels" (dict "ctx" $ "app" "debezium-usage-setup") | nindent 4 }}
+  annotations:
+    {{- include "eai.hook" "-10" | nindent 4 }}
+data:
+  {{- (.Files.Glob "files/debezium/setup-usage-db.sql").AsConfig | nindent 2 }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: usage-db-sql
+  labels:
+    {{- include "eai.labels" (dict "ctx" $ "app" "usage-db-setup") | nindent 4 }}
+  annotations:
+    {{- include "eai.hook" "-10" | nindent 4 }}
+data:
+  {{- (.Files.Glob "files/03-java-usage-service/setup/create-database.sql").AsConfig | nindent 2 }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: notification-db-sql
+  labels:
+    {{- include "eai.labels" (dict "ctx" $ "app" "notification-db-setup") | nindent 4 }}
+  annotations:
+    {{- include "eai.hook" "-10" | nindent 4 }}
+data:
+  {{- (.Files.Glob "files/04-python-notification-service/setup/create-database.sql").AsConfig | nindent 2 }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: event-schemas
+  labels:
+    {{- include "eai.labels" (dict "ctx" $ "app" "schema-register") | nindent 4 }}
+  annotations:
+    {{- include "eai.hook" "-10" | nindent 4 }}
+data:
+  {{- (.Files.Glob "files/scripts/event-schemas.py").AsConfig | nindent 2 }}
+  {{- (.Files.Glob "files/docs/api/events/*.schema.json").AsConfig | nindent 2 }}

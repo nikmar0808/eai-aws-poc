@@ -1,0 +1,14 @@
+# The chart's identity card (Overview, lesson A12). Helm reads this file first; without it a folder is not a chart.
+apiVersion: v2                      # the chart format of Helm 3 and 4 (v1 was Helm 2's)
+name: eai                           # the chart's name; the release installed from it is also called eai (scripts\k8s-helm.ps1)
+description: The EAI backend (Stages 1 to 3 of POC 5) as one Helm chart - PostgreSQL, Keycloak, the REST services, Kafka on Strimzi, Kafka Connect with both outbox connectors, the schema registry, the two consumers, their one-off Jobs and the nightly clean-up.
+type: application                   # an installable chart ("library" charts only hold shared templates)
+# Two versions, which people often mix up:
+#   version     the version of the PACKAGE (these templates and values). Raised when the chart itself changes.
+#   appVersion  the version of the SOFTWARE it installs. Informational only; here the images carry a tag per commit
+#               instead (image.tag in the values), so appVersion just names the POC.
+version: 0.1.0
+appVersion: "poc5"
+# The Strimzi operator is NOT a dependency of this chart: it is cluster-wide, installed once per cluster by
+# scripts\k8s-strimzi.ps1 as its own release (a platform-team job on a real project). This chart only uses its
+# resource kinds (Kafka, KafkaTopic, ...), which must exist before it is installed.

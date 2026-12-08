@@ -1,0 +1,315 @@
+{{- /*
+The seven one-off Jobs of Stages 1 to 3, as Helm hooks (the annotations come from "eai.hook" in _helpers.tpl).
+In Stages 1 to 3 scripts\k8s-deploy.ps1 deleted each Job, made it again and waited for it, in a fixed order. As hooks,
+Helm does the same: before each run it deletes the previous Job (before-hook-creation), then makes the Jobs one at a
+time in order of weight, waiting for each to complete; a Job that fails stops the install or upgrade.
+  weight -10  the ConfigMaps they read (hooks\sql-configmaps.yaml)
+  weight 0    usage-db-setup, notification-db-setup  the two consumers' databases and users
+  weight 1    db-migrate, notification-db-migrate    the migrations (Alembic), python-validator's and notification's
+  weight 2    debezium-db-setup                      Debezium's user and publication (needs the outbox table: weight 1)
+  weight 3    schema-register                        the event schemas into the registry
+  weight 4    debezium-usage-setup                   Debezium's rights on usage (needs usage-service's own outbox table,
+                                                     which Flyway creates when usage-service starts)
+Every Job is safe to run again (its SQL checks before it creates; Alembic does nothing when up to date), because it
+runs at every upgrade, whether or not anything changed.
+Each Job's pod is otherwise exactly as in its Stage 1 to 3 file, plus an init container that waits for what it needs.
+*/}}
+{{- $pgAdmin := list
+      (dict "name" "PGUSER" "value" "smart_meter_admin")
+      (dict "name" "PGDATABASE" "value" "smart_meter_warehouse")
+      (dict "name" "PGPASSWORD" "valueFrom" (dict "secretKeyRef" (dict "name" .Values.secretName "key" "POSTGRES_PASSWORD"))) }}
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: usage-db-setup
+  labels:
+    {{- include "eai.labels" (dict "ctx" $ "app" "usage-db-setup") | nindent 4 }}
+  annotations:
+    {{- include "eai.hook" "0" | nindent 4 }}
+spec:
+  backoffLimit: 3
+  template:
+    metadata:
+      labels:
+        {{- include "eai.podLabels" (dict "app" "usage-db-setup") | nindent 8 }}
+    spec:
+      restartPolicy: Never
+      initContainers:
+        # On a first install the Jobs start while PostgreSQL itself is still starting: wait until it answers.
+        {{- include "eai.waitFor" (dict "ctx" $ "name" "wait-for-postgres" "check" "pg_isready -q" "env" $pgAdmin) | nindent 8 }}
+      containers:
+        - name: psql
+          image: {{ .Values.publicImages.postgres }}
+          env:
+            - name: PGHOST
+              value: postgres-db
+            - name: PGUSER
+              value: smart_meter_admin
+            - name: PGDATABASE
+              value: smart_meter_warehouse
+            - name: PGPASSWORD
+              valueFrom:
+                secretKeyRef: { name: {{ .Values.secretName }}, key: POSTGRES_PASSWORD }
+            - name: USAGE_DB_PASSWORD
+              valueFrom:
+                secretKeyRef: { name: {{ .Values.secretName }}, key: USAGE_DB_PASSWORD }
+          command: ["sh", "-c", "psql -v ON_ERROR_STOP=1 -v usage_password=\"$USAGE_DB_PASSWORD\" -f /scripts/create-database.sql"]
+          volumeMounts:
+            - name: sql
+              mountPath: /scripts
+              readOnly: true
+          resources:
+            requests: { memory: 32Mi, cpu: 50m }
+            limits: { memory: 128Mi }
+      volumes:
+        - name: sql
+          configMap:
+            name: usage-db-sql
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: notification-db-setup
+  labels:
+    {{- include "eai.labels" (dict "ctx" $ "app" "notification-db-setup") | nindent 4 }}
+  annotations:
+    {{- include "eai.hook" "0" | nindent 4 }}
+spec:
+  backoffLimit: 3
+  template:
+    metadata:
+      labels:
+        {{- include "eai.podLabels" (dict "app" "notification-db-setup") | nindent 8 }}
+    spec:
+      restartPolicy: Never
+      initContainers:
+        {{- include "eai.waitFor" (dict "ctx" $ "name" "wait-for-postgres" "check" "pg_isready -q" "env" $pgAdmin) | nindent 8 }}
+      containers:
+        - name: psql
+          image: {{ .Values.publicImages.postgres }}
+          env:
+            - name: PGHOST
+              value: postgres-db
+            - name: PGUSER
+              value: smart_meter_admin
+            - name: PGDATABASE
+              value: smart_meter_warehouse
+            - name: PGPASSWORD
+              valueFrom:
+                secretKeyRef: { name: {{ .Values.secretName }}, key: POSTGRES_PASSWORD }
+            - name: NOTIFICATION_DB_PASSWORD
+              valueFrom:
+                secretKeyRef: { name: {{ .Values.secretName }}, key: NOTIFICATION_DB_PASSWORD }
+          command: ["sh", "-c", "psql -v ON_ERROR_STOP=1 -v notification_password=\"$NOTIFICATION_DB_PASSWORD\" -f /scripts/create-database.sql"]
+          volumeMounts:
+            - name: sql
+              mountPath: /scripts
+              readOnly: true
+          resources:
+            requests: { memory: 32Mi, cpu: 50m }
+            limits: { memory: 128Mi }
+      volumes:
+        - name: sql
+          configMap:
+            name: notification-db-sql
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: db-migrate
+  labels:
+    {{- include "eai.labels" (dict "ctx" $ "app" "db-migrate") | nindent 4 }}
+  annotations:
+    {{- include "eai.hook" "1" | nindent 4 }}
+spec:
+  backoffLimit: 3
+  template:
+    metadata:
+      labels:
+        {{- include "eai.podLabels" (dict "app" "db-migrate") | nindent 8 }}
+    spec:
+      restartPolicy: Never
+      initContainers:
+        {{- include "eai.waitFor" (dict "ctx" $ "name" "wait-for-postgres" "check" "pg_isready -q" "env" $pgAdmin) | nindent 8 }}
+      containers:
+        - name: alembic
+          # The service's own image of THIS build: at an upgrade the new migrations run before the new code starts.
+          image: {{ include "eai.image" (dict "ctx" $ "name" "eai-python-validator") }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          command: ["alembic", "upgrade", "head"]
+          env:
+            - name: POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef: { name: {{ .Values.secretName }}, key: POSTGRES_PASSWORD }
+            - name: DATABASE_URL
+              value: postgresql+psycopg://smart_meter_admin:$(POSTGRES_PASSWORD)@postgres-db:5432/smart_meter_warehouse
+          resources:
+            requests: { memory: 128Mi, cpu: 100m }
+            limits: { memory: 256Mi }
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: notification-db-migrate
+  labels:
+    {{- include "eai.labels" (dict "ctx" $ "app" "notification-db-migrate") | nindent 4 }}
+  annotations:
+    {{- include "eai.hook" "1" | nindent 4 }}
+spec:
+  backoffLimit: 3
+  template:
+    metadata:
+      labels:
+        {{- include "eai.podLabels" (dict "app" "notification-db-migrate") | nindent 8 }}
+    spec:
+      restartPolicy: Never
+      containers:
+        - name: alembic
+          image: {{ include "eai.image" (dict "ctx" $ "name" "eai-notification-service") }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          command: ["alembic", "upgrade", "head"]
+          env:
+            - name: NOTIFICATION_DB_HOST
+              value: postgres-db
+            - name: NOTIFICATION_DB_USER
+              value: notification_app
+            - name: NOTIFICATION_DB_PASSWORD
+              valueFrom:
+                secretKeyRef: { name: {{ .Values.secretName }}, key: NOTIFICATION_DB_PASSWORD }
+          resources:
+            requests: { memory: 64Mi, cpu: 50m }
+            limits: { memory: 256Mi }
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: debezium-db-setup
+  labels:
+    {{- include "eai.labels" (dict "ctx" $ "app" "debezium-db-setup") | nindent 4 }}
+  annotations:
+    {{- include "eai.hook" "2" | nindent 4 }}
+spec:
+  backoffLimit: 3
+  template:
+    metadata:
+      labels:
+        {{- include "eai.podLabels" (dict "app" "debezium-db-setup") | nindent 8 }}
+    spec:
+      restartPolicy: Never
+      containers:
+        - name: psql
+          image: {{ .Values.publicImages.postgres }}
+          env:
+            - name: PGHOST
+              value: postgres-db
+            - name: PGUSER
+              value: smart_meter_admin
+            - name: PGDATABASE
+              value: smart_meter_warehouse
+            - name: PGPASSWORD
+              valueFrom:
+                secretKeyRef: { name: {{ .Values.secretName }}, key: POSTGRES_PASSWORD }
+            - name: DEBEZIUM_DB_PASSWORD
+              valueFrom:
+                secretKeyRef: { name: {{ .Values.secretName }}, key: DEBEZIUM_DB_PASSWORD }
+          command: ["sh", "-c", "psql -v ON_ERROR_STOP=1 -v dbz_password=\"$DEBEZIUM_DB_PASSWORD\" -f /scripts/setup-db.sql"]
+          volumeMounts:
+            - name: sql
+              mountPath: /scripts
+              readOnly: true
+          resources:
+            requests: { memory: 32Mi, cpu: 50m }
+            limits: { memory: 128Mi }
+      volumes:
+        - name: sql
+          configMap:
+            name: debezium-setup-sql
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: schema-register
+  labels:
+    {{- include "eai.labels" (dict "ctx" $ "app" "schema-register") | nindent 4 }}
+  annotations:
+    {{- include "eai.hook" "3" | nindent 4 }}
+spec:
+  backoffLimit: 3
+  template:
+    metadata:
+      labels:
+        {{- include "eai.podLabels" (dict "app" "schema-register") | nindent 8 }}
+    spec:
+      restartPolicy: Never
+      containers:
+        - name: register
+          image: {{ .Values.publicImages.python }}
+          workingDir: /repo
+          command: ["python", "scripts/event-schemas.py", "register", "http://schema-registry:8080"]
+          volumeMounts:
+            - name: files
+              mountPath: /repo
+              readOnly: true
+          resources:
+            requests: { memory: 32Mi, cpu: 50m }
+            limits: { memory: 128Mi }
+      volumes:
+        - name: files
+          configMap:
+            name: event-schemas
+            items:
+              - { key: event-schemas.py, path: scripts/event-schemas.py }
+              - { key: readings-stored.schema.json, path: docs/api/events/readings-stored.schema.json }
+              - { key: voltage-excursion-detected.schema.json, path: docs/api/events/voltage-excursion-detected.schema.json }
+              - { key: usage-threshold-exceeded.schema.json, path: docs/api/events/usage-threshold-exceeded.schema.json }
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: debezium-usage-setup
+  labels:
+    {{- include "eai.labels" (dict "ctx" $ "app" "debezium-usage-setup") | nindent 4 }}
+  annotations:
+    {{- include "eai.hook" "4" | nindent 4 }}
+spec:
+  backoffLimit: 3
+  # On a first install this Job waits (init container) for usage-service to start and create its outbox table; the
+  # whole Job, waiting included, must finish within this time or it is marked Failed.
+  activeDeadlineSeconds: 600
+  template:
+    metadata:
+      labels:
+        {{- include "eai.podLabels" (dict "app" "debezium-usage-setup") | nindent 8 }}
+    spec:
+      restartPolicy: Never
+      initContainers:
+        # Reads usage-service's outbox table, which Flyway creates when usage-service starts: fails until it exists.
+        {{- include "eai.waitFor" (dict "ctx" $ "name" "wait-for-usage-outbox" "check" "psql -tAc 'select 1 from public.outbox limit 1' >/dev/null 2>&1" "env" (list
+              (dict "name" "PGUSER" "value" "smart_meter_admin")
+              (dict "name" "PGDATABASE" "value" "usage")
+              (dict "name" "PGPASSWORD" "valueFrom" (dict "secretKeyRef" (dict "name" .Values.secretName "key" "POSTGRES_PASSWORD"))))) | nindent 8 }}
+      containers:
+        - name: psql
+          image: {{ .Values.publicImages.postgres }}
+          env:
+            - name: PGHOST
+              value: postgres-db
+            - name: PGUSER
+              value: smart_meter_admin
+            - name: PGDATABASE
+              value: usage
+            - name: PGPASSWORD
+              valueFrom:
+                secretKeyRef: { name: {{ .Values.secretName }}, key: POSTGRES_PASSWORD }
+          command: ["psql", "-v", "ON_ERROR_STOP=1", "-f", "/scripts/setup-usage-db.sql"]
+          volumeMounts:
+            - name: sql
+              mountPath: /scripts
+              readOnly: true
+          resources:
+            requests: { memory: 32Mi, cpu: 50m }
+            limits: { memory: 128Mi }
+      volumes:
+        - name: sql
+          configMap:
+            name: debezium-usage-sql

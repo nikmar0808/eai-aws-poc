@@ -1,0 +1,97 @@
+{{- /*
+Kafka, run by the Strimzi operator, as Stage 2's deploy\k8s\kafka.yaml: one KafkaNodePool (the pods) and one Kafka
+(the cluster). The operator itself is not in this chart (Chart.yaml says why).
+helm.sh/resource-policy: keep tells Helm never to delete these two objects, not even on "helm uninstall": deleting
+the Kafka resource would make the operator remove the broker and every event with it. Removing Kafka must be a
+deliberate kubectl delete, never a side effect of uninstalling the application.
+Labels: these two keep exactly the labels of Stage 2, not the chart's full set. Strimzi copies a resource's labels onto
+the pods it makes, and a changed label on the broker's pod would make the operator restart the broker for nothing.
+Helm does not need the labels: it recognises its objects by the annotations meta.helm.sh/release-name and
+-namespace, which it writes itself.
+*/}}
+apiVersion: kafka.strimzi.io/v1
+kind: KafkaNodePool
+metadata:
+  name: dual-role
+  labels:
+    strimzi.io/cluster: eai             # the Kafka resource below that this pool belongs to
+    app.kubernetes.io/part-of: eai      # only the labels of Stage 2: see below
+  annotations:
+    helm.sh/resource-policy: keep
+spec:
+  replicas: {{ .Values.kafka.replicas }}
+  roles:
+    - controller
+    - broker
+  storage:
+    type: persistent-claim
+    size: {{ .Values.kafka.storageSize }}
+    {{- with .Values.kafka.storageClass }}
+    class: {{ . }}                      # written only when the values give one ("with" skips an empty value)
+    {{- end }}
+    deleteClaim: false
+  resources:
+    {{- toYaml .Values.kafka.resources | nindent 4 }}
+  jvmOptions:
+    -Xms: {{ .Values.kafka.heap }}
+    -Xmx: {{ .Values.kafka.heap }}
+---
+apiVersion: kafka.strimzi.io/v1
+kind: Kafka
+metadata:
+  name: eai
+  labels:
+    app.kubernetes.io/part-of: eai
+  annotations:
+    helm.sh/resource-policy: keep
+spec:
+  kafka:
+    version: {{ .Values.kafka.version }}
+    listeners:
+      - name: plain
+        port: 9092
+        type: internal
+        tls: false
+      - name: laptop
+        port: 9094
+        type: internal
+        tls: false
+        configuration:
+          brokers:
+            - broker: 0
+              advertisedHost: 127.0.0.1
+              advertisedPort: 9092
+    config:
+      offsets.topic.replication.factor: 1
+      transaction.state.log.replication.factor: 1
+      transaction.state.log.min.isr: 1
+      share.coordinator.state.topic.replication.factor: 1
+      share.coordinator.state.topic.min.isr: 1
+      default.replication.factor: 1
+      min.insync.replicas: 1
+      auto.create.topics.enable: false
+      group.initial.rebalance.delay.ms: 0
+    {{- if .Values.monitoring.enabled }}
+    # Stage 5: the broker's own metrics (messages and bytes per topic), read from Kafka's JMX by the Prometheus JMX
+    # exporter that Strimzi builds into its image. The rules that pick and name them are in the ConfigMap kafka-metrics
+    # (templates\monitoring\metrics-config.yaml). Strimzi then opens port 9404, named tcp-prometheus, on the broker pod.
+    metricsConfig:
+      type: jmxPrometheusExporter
+      valueFrom:
+        configMapKeyRef:
+          name: kafka-metrics
+          key: kafka-metrics-config.yml
+    {{- end }}
+  entityOperator:
+    topicOperator:
+      resources:
+        {{- toYaml .Values.kafka.topicOperatorResources | nindent 8 }}
+  {{- if .Values.monitoring.enabled }}
+  # Stage 5: Strimzi's Kafka Exporter, a separate pod (eai-kafka-exporter) that publishes consumer lag and partition
+  # offsets as metrics on its port tcp-prometheus. The regular expressions choose which topics and groups it reports.
+  kafkaExporter:
+    topicRegex: ".*"
+    groupRegex: ".*"
+    resources:
+      {{- toYaml .Values.monitoring.kafkaExporter.resources | nindent 6 }}
+  {{- end }}

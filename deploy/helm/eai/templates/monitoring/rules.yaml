@@ -1,0 +1,53 @@
+{{- /*
+Stage 5: one alert rule. A PrometheusRule is another Prometheus Operator kind: Prometheus evaluates its expression
+every evaluation interval (30 s here); when the expression has results for longer than "for", the alert fires.
+Without Alertmanager (left out to save memory, Part A) a firing alert is seen in Prometheus and Grafana, not sent
+anywhere; production adds Alertmanager to route it to e-mail, Slack, PagerDuty or Teams.
+kafka_consumergroup_lag comes from Strimzi's Kafka Exporter: per group, topic and partition, the latest offset minus
+the group's committed offset. "sum by (consumergroup)" adds the partitions up, one number per group.
+clamp_min(..., 0): the exporter can report a small negative lag for a partition the group has committed nothing in
+yet (-1 per such partition); counted as 0 so it cannot hide real lag in another partition.
+The {{`{{ ... }}`}} parts are Prometheus' own template placeholders inside the alert's text; the backquotes make Helm
+write them out unchanged instead of filling them in itself.
+Stage 7: a second alert, DeadLettersArrived. A poison message moves a dead-letter topic's offset up by one while every
+pod stays healthy and lag stays at 0 (Stage 6's poison drill), so neither kubectl nor ConsumerLagHigh would notice it.
+kafka_topic_partition_current_offset is the newest offset of each partition (also from the Kafka Exporter);
+increase(...[window]) is how much it grew within the window, so "> 0" means at least one dead letter arrived lately.
+Also Stage 7: each alert carries a runbook_url annotation, the address of its own section in docs/runbooks/k8s-triage.md.
+Whoever receives the alert (a person, or Alertmanager's message to them) opens the first steps in one click.
+CI checks this file twice on every pull request: promtool check rules (is it valid PromQL and a valid rules file?) and
+promtool test rules with deploy/monitoring/eai-alerts.test.yaml (does each alert fire, and stay quiet, when it should?).
+*/}}
+{{- if and .Values.monitoring.enabled (.Capabilities.APIVersions.Has "monitoring.coreos.com/v1/PrometheusRule") }}
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: eai-alerts
+  labels:
+    {{- include "eai.labels" (dict "ctx" $ "app" "monitoring") | nindent 4 }}
+spec:
+  groups:
+    - name: eai-kafka
+      rules:
+        - alert: ConsumerLagHigh
+          expr: sum by (consumergroup) (clamp_min(kafka_consumergroup_lag{consumergroup=~"usage-service|notification-service"}, 0)) > {{ .Values.monitoring.lagAlert.threshold }}
+          for: {{ .Values.monitoring.lagAlert.for }}
+          labels:
+            severity: warning
+          annotations:
+            summary: {{`"Consumer group {{ $labels.consumergroup }} is {{ $value }} events behind"`}}
+            description: {{`"The group has not read its topics' newest events for a while: is the consumer running (kubectl -n eai get pods), and is it failing on events (its log; the .DLT topics)?"`}}
+            runbook_url: {{ printf "%s#consumerlaghigh" .Values.monitoring.runbookUrl | quote }}
+        # Stage 7. sum by (topic): one alert per dead-letter topic, whatever partition the message landed in.
+        # The summary names no number on purpose: increase() extrapolates over the window, so its value is rarely a
+        # whole number (1.05 for one message) and would only confuse the reader.
+        - alert: DeadLettersArrived
+          expr: sum by (topic) (increase(kafka_topic_partition_current_offset{topic=~".*\\.DLT"}[{{ .Values.monitoring.deadLetterAlert.window }}])) > 0
+          for: {{ .Values.monitoring.deadLetterAlert.for }}
+          labels:
+            severity: warning
+          annotations:
+            summary: {{`"Events were dead-lettered on {{ $labels.topic }}"`}}
+            description: {{`"A consumer met events it can never process and moved them to this topic. No pod is unhealthy and lag stays at 0, so only this alert shows it. Read the topic's newest messages and their headers, then discard them or fix the cause and replay."`}}
+            runbook_url: {{ printf "%s#deadlettersarrived" .Values.monitoring.runbookUrl | quote }}
+{{- end }}

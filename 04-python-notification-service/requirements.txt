@@ -1,0 +1,34 @@
+# notification-service's runtime libraries (POC 4, Stage 5), every one pinned, transitive ones included, so the image
+# is the same on every build. Versions as pip resolved them in python:3.14-slim on 30 November 2026.
+# The Kafka client: Confluent's Python library around librdkafka (the C library kcat also uses); its wheel carries
+# librdkafka 2.16.0, so the image needs no system package for Kafka.
+confluent-kafka==2.16.2
+# PostgreSQL: psycopg 3 and its compiled part (no compiler or libpq package needed in the image).
+psycopg==3.3.9
+psycopg-binary==3.3.9
+# Not imported by this code: FastAPI 0.165 requires it (pip show: Required-by fastapi). Pinned all the same, so the
+# image is the same on every build.
+opentelemetry-api==1.45.2
+# The read endpoint and /health.
+fastapi==0.165.1
+starlette==1.10.0
+uvicorn==0.55.0
+h11==0.16.0
+click==8.5.1
+anyio==4.16.0
+idna==3.21
+annotated-doc==0.0.7
+# Settings from environment variables, validated at start-up.
+pydantic==2.14.4
+pydantic_core==2.50.5
+pydantic-settings==2.16.4
+python-dotenv==1.2.4
+annotated-types==0.8.0
+typing-inspection==0.4.5
+typing_extensions==4.16.0
+# Migrations: Alembic owns the tables (ADR-006, as in python-validator). SQLAlchemy is only Alembic's connection layer
+# here; the service's own SQL goes through psycopg directly.
+alembic==1.20.1
+SQLAlchemy==2.1.10
+Mako==1.4.3
+MarkupSafe==3.0.4

@@ -1,0 +1,120 @@
+asyncapi: 3.0.0
+info:
+  title: usage-service events
+  version: 1.0.0
+  description: |
+    What usage-service reads and what it publishes (POC 4, Stage 4). A second document beside events.asyncapi.yaml,
+    because each service describes its own side: python-validator's document says what it sends, this one says what
+    usage-service receives and what it sends. Both describe meter-readings-stored with the same schema file, so the
+    two can never disagree about the payload.
+
+    usage-service is a consumer that becomes a producer. It reads every ReadingsStored event as the consumer group
+    usage-service, adds the readings to each meter's daily totals (the day is the local day in India), and, in the same
+    transaction, writes a UsageThresholdExceeded event to its own outbox when a meter's total first reaches the day's
+    threshold. A second Debezium connector, with its own slot on usage-service's database, publishes those events.
+    Delivery is at least once at every hop, so consumers of usage-alerts must skip an event_id they have seen.
+  contact:
+    name: eai-backend-poc
+    url: https://github.com/nikmar0808/eai-backend-poc
+defaultContentType: application/json
+
+servers:
+  local:
+    host: 127.0.0.1:9092
+    protocol: kafka
+    description: The single local broker of docker-compose.events.yml (HOST listener). No security, development only.
+
+channels:
+  meterReadingsStored:
+    address: meter-readings-stored
+    title: Meter readings stored
+    description: Published by python-validator (events.asyncapi.yaml). Key = meter_id.
+    messages:
+      readingsStored:
+        $ref: '#/components/messages/ReadingsStored'
+  usageAlerts:
+    address: usage-alerts
+    title: Usage alerts
+    description: |
+      One event each time a meter's total for a day reaches the day's threshold: at most one per meter per day.
+      Key = meter_id, so one meter's alerts stay in order.
+    messages:
+      usageThresholdExceeded:
+        $ref: '#/components/messages/UsageThresholdExceeded'
+    bindings:
+      kafka:
+        topic: usage-alerts
+        partitions: 3
+        replicas: 1
+        topicConfiguration:
+          retention.ms: 604800000
+          cleanup.policy: [delete]
+        bindingVersion: 0.5.0
+
+operations:
+  receiveReadingsStored:
+    action: receive
+    title: Count stored readings
+    summary: usage-service adds every ReadingsStored event to the meter's daily totals, skipping event IDs it has seen.
+    channel:
+      $ref: '#/channels/meterReadingsStored'
+    messages:
+      - $ref: '#/channels/meterReadingsStored/messages/readingsStored'
+    bindings:
+      kafka:
+        groupId:
+          type: string
+          const: usage-service
+        bindingVersion: 0.5.0
+  publishUsageThresholdExceeded:
+    action: send
+    title: Publish usage threshold exceeded
+    summary: usage-service announces that a meter's day has reached the threshold, in the same transaction as the total.
+    channel:
+      $ref: '#/channels/usageAlerts'
+    messages:
+      - $ref: '#/channels/usageAlerts/messages/usageThresholdExceeded'
+
+components:
+  messages:
+    ReadingsStored:
+      name: ReadingsStored
+      title: Readings stored
+      summary: A batch of readings for one meter, exactly as stored by python-validator.
+      contentType: application/json
+      payload:
+        $ref: './events/readings-stored.schema.json'
+    UsageThresholdExceeded:
+      name: UsageThresholdExceeded
+      title: Usage threshold exceeded
+      summary: A meter's day has reached the threshold; names the ReadingsStored event that caused it.
+      contentType: application/json
+      headers:
+        type: object
+        required: [id, type]
+        properties:
+          id:
+            type: string
+            description: The event_id again, set by the outbox router.
+          type:
+            type: string
+            const: UsageThresholdExceeded
+      payload:
+        $ref: './events/usage-threshold-exceeded.schema.json'
+      bindings:
+        kafka:
+          key:
+            type: string
+            description: The meter_id.
+          bindingVersion: 0.5.0
+      examples:
+        - name: just-over
+          summary: The total went from below 10.0 kWh to 10.4 kWh
+          payload:
+            event_id: 3d6f0a1e-2b4c-4d5e-8f90-a1b2c3d4e5f6
+            occurred_at: '2026-11-25T09:12:00.123456Z'
+            meter_id: MTR-0001
+            usage_date: '2026-11-25'
+            threshold_kwh: 10.0
+            total_kwh: 10.4
+            caused_by_event_id: 6f1c2d4e-8a7b-4c3d-9e1f-2a3b4c5d6e7f

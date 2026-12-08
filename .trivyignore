@@ -1,0 +1,13 @@
+# Accepted findings of the four service images and the dependency files (the Kafka Connect image has its own file,
+# deploy/kafka-connect/.trivyignore). Every entry has a reason and an expiry date; re-triage before the date.
+#
+# Re-triaged 2026-12-08 against develop, every image built and scanned without this file. Seven entries of the
+# 2026-10-26 triage were removed because their findings are gone: Tomcat (the gateway's pom pins tomcat.version 10.1.61),
+# urllib3 (2.8.0 is pinned), msgpack (pip, which carried it, is no longer in the python-validator image) and setuptools
+# (in no image or dependency file). Two remain.
+
+# org.springframework:spring-webmvc 6.2.19 in java-gateway, fixed only in 7.0.9, which is Spring Framework 7: it needs
+# the gateway on Spring Boot 4 (Spring Security 7, Jackson 3), a planned upgrade of its own; Spring Boot 3.5's
+# Framework 6.2 line has no fix. Rated CRITICAL by Trivy's database of 2026-12-07 (HIGH at the triage of 2026-10-26).
+CVE-2026-47884 exp:2027-03-31
+CVE-2026-47890 exp:2027-03-31

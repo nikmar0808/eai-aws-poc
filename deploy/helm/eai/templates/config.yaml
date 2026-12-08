@@ -1,0 +1,23 @@
+{{- /*
+The ConfigMap eai-config: ordinary settings shared by the backend's pods (Overview, lesson A6). The same keys as
+Stage 1's deploy\k8s\config.yaml, now filled from values.yaml. Passwords are not here: they stay in the Secret
+eai-secrets, made from .env by scripts\k8s-helm.ps1, outside the chart.
+This file alone is what the checksum/config annotation fingerprints (_helpers.tpl): keep only eai-config in it.
+*/}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: eai-config
+  labels:
+    {{- include "eai.labels" (dict "ctx" $ "app" "eai-config") | nindent 4 }}
+data:
+  TZ: {{ .Values.timezone | quote }}
+  KC_HOSTNAME: {{ .Values.config.kcHostname | quote }}
+  SECURITY_JWT_ISSUER: {{ .Values.config.jwtIssuer | quote }}
+  SECURITY_JWT_JWK_SET_URI: {{ .Values.config.jwkSetUri | quote }}
+  SECURITY_JWT_AUDIENCE: {{ .Values.config.jwtAudience | quote }}
+  INTEGRATION_PYTHON_BASE-URL: {{ .Values.config.pythonBaseUrl | quote }}
+  {{- /* range walks the map config.extra and writes one line per key; quote keeps every value a string. */}}
+  {{- range $key, $value := .Values.config.extra }}
+  {{ $key }}: {{ $value | quote }}
+  {{- end }}

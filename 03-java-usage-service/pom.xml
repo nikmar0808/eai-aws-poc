@@ -1,0 +1,195 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- usage-service (POC 4, Stage 4): a consumer of meter-readings-stored that keeps daily kWh totals per meter, and a
+     producer of usage-alerts through its own transactional outbox. Started from Spring Initializr's project for
+     Spring Boot 4.2.0 (30 Nov 2026), then trimmed: only the starters the service uses. -->
+<project xmlns="http://maven.apache.org/POM/4.0.0" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+
+    <!-- The Spring Boot parent manages the version of every library below that has no <version> of its own:
+         Spring for Apache Kafka 4.2.0, the Kafka client 4.4.0, Flyway 12.11.0, the PostgreSQL driver 42.7.14,
+         Testcontainers 2.0.5, JUnit 6, AssertJ, Mockito and Awaitility, as Maven resolved them in the pre-check. -->
+    <parent>
+        <groupId>org.springframework.boot</groupId>
+        <artifactId>spring-boot-starter-parent</artifactId>
+        <version>4.2.0</version>
+        <relativePath/>
+    </parent>
+
+    <groupId>com.utility</groupId>
+    <artifactId>usage-service</artifactId>
+    <version>1.0.0</version>
+    <name>usage-service</name>
+    <description>Daily usage per meter from meter-readings-stored; publishes UsageThresholdExceeded</description>
+
+    <properties>
+        <java.version>21</java.version>
+    </properties>
+
+    <!-- Versions chosen here win over the ones other libraries ask for. The Kafka client 4.4.0 brings two compression
+         libraries with HIGH vulnerabilities that have fixed versions (Trivy, 30 Nov 2026): lz4-java 1.11.2 (fixed in
+         1.11.4) and snappy-java 1.1.10.7 (fixed in 1.1.10.9). Pinned until a Kafka client release brings the fixed
+         ones itself; then these two entries are removed (mvn dependency:tree shows what the client asks for). -->
+    <dependencyManagement>
+        <dependencies>
+            <dependency>
+                <groupId>at.yawk.lz4</groupId>
+                <artifactId>lz4-java</artifactId>
+                <version>1.11.4</version>
+            </dependency>
+            <dependency>
+                <groupId>org.xerial.snappy</groupId>
+                <artifactId>snappy-java</artifactId>
+                <version>1.1.10.12</version>
+            </dependency>
+        </dependencies>
+    </dependencyManagement>
+
+    <dependencies>
+        <!-- Spring Boot 4 splits starters by technology. This one: Spring MVC and embedded Tomcat, for the read endpoint. -->
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-webmvc</artifactId>
+        </dependency>
+        <!-- /actuator/health: the Compose health check. Only the health endpoint is exposed (application.properties). -->
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-actuator</artifactId>
+        </dependency>
+        <!-- A connection pool (HikariCP), JdbcClient and Spring's transaction manager for JDBC. -->
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-jdbc</artifactId>
+        </dependency>
+        <!-- Flyway runs src/main/resources/db/migration at start-up, before the listener starts. -->
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-flyway</artifactId>
+        </dependency>
+        <!-- Flyway 10 and later keep each database's support in its own module. -->
+        <dependency>
+            <groupId>org.flywaydb</groupId>
+            <artifactId>flyway-database-postgresql</artifactId>
+        </dependency>
+        <!-- Spring for Apache Kafka: @KafkaListener, the listener container, offsets and error handling. -->
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-kafka</artifactId>
+        </dependency>
+        <!-- @Validated settings: the service refuses to start with a missing or non-positive threshold. -->
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-validation</artifactId>
+        </dependency>
+        <!-- The JDBC driver. Runtime only: the code talks to JDBC's interfaces, never to the driver's classes. -->
+        <dependency>
+            <groupId>org.postgresql</groupId>
+            <artifactId>postgresql</artifactId>
+            <scope>runtime</scope>
+        </dependency>
+
+        <!-- Tests only (scope test: never in the jar or the image). -->
+        <!-- JUnit, AssertJ, Mockito, MockMvc and @WebMvcTest. -->
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-webmvc-test</artifactId>
+            <scope>test</scope>
+        </dependency>
+        <!-- Spring for Apache Kafka's test support; brings Awaitility too. -->
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-kafka-test</artifactId>
+            <scope>test</scope>
+        </dependency>
+        <!-- @ServiceConnection: Spring Boot reads a Testcontainers container's address and credentials by itself. -->
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-testcontainers</artifactId>
+            <scope>test</scope>
+        </dependency>
+        <!-- Throwaway Kafka and PostgreSQL in Docker for the tests. Testcontainers 2 names its modules testcontainers-*. -->
+        <dependency>
+            <groupId>org.testcontainers</groupId>
+            <artifactId>testcontainers-junit-jupiter</artifactId>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>org.testcontainers</groupId>
+            <artifactId>testcontainers-kafka</artifactId>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>org.testcontainers</groupId>
+            <artifactId>testcontainers-postgresql</artifactId>
+            <scope>test</scope>
+        </dependency>
+        <!-- Waits for an asynchronous result (the listener runs on its own threads) without fixed sleeps. -->
+        <dependency>
+            <groupId>org.awaitility</groupId>
+            <artifactId>awaitility</artifactId>
+            <scope>test</scope>
+        </dependency>
+    </dependencies>
+
+    <build>
+        <finalName>usage-service</finalName>          <!-- target/usage-service.jar, the name the Dockerfile copies -->
+        <plugins>
+            <!-- Packages one runnable jar with every library inside: java -jar usage-service.jar. -->
+            <plugin>
+                <groupId>org.springframework.boot</groupId>
+                <artifactId>spring-boot-maven-plugin</artifactId>
+            </plugin>
+            <!-- The JVM that runs the tests uses India's time zone under its current name. Windows reports the old
+                 name, Asia/Calcutta; the JDBC driver passes the JVM's zone to PostgreSQL when it connects, and the
+                 pre-check saw a PostgreSQL image refuse that name. @{argLine} keeps what JaCoCo adds below. -->
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-surefire-plugin</artifactId>
+                <configuration>
+                    <argLine>@{argLine} -Duser.timezone=Asia/Kolkata</argLine>
+                </configuration>
+            </plugin>
+            <!-- Line coverage, with a gate in mvn verify, as in the gateway. -->
+            <plugin>
+                <groupId>org.jacoco</groupId>
+                <artifactId>jacoco-maven-plugin</artifactId>
+                <version>0.8.16</version>
+                <configuration>
+                    <excludes>
+                        <exclude>com/utility/usage/UsageServiceApplication.class</exclude>  <!-- main() only -->
+                    </excludes>
+                </configuration>
+                <executions>
+                    <execution>
+                        <id>prepare-agent</id>                 <!-- sets argLine to attach the coverage agent -->
+                        <goals><goal>prepare-agent</goal></goals>
+                    </execution>
+                    <execution>
+                        <id>report</id>                        <!-- target/site/jacoco: the HTML report and jacoco.csv -->
+                        <phase>verify</phase>
+                        <goals><goal>report</goal></goals>
+                    </execution>
+                    <execution>
+                        <id>check</id>                         <!-- fails mvn verify below the minimum -->
+                        <phase>verify</phase>
+                        <goals><goal>check</goal></goals>
+                        <configuration>
+                            <rules>
+                                <rule>
+                                    <element>BUNDLE</element>
+                                    <limits>
+                                        <limit>
+                                            <counter>LINE</counter>
+                                            <value>COVEREDRATIO</value>
+                                            <minimum>0.90</minimum>
+                                        </limit>
+                                    </limits>
+                                </rule>
+                            </rules>
+                        </configuration>
+                    </execution>
+                </executions>
+            </plugin>
+        </plugins>
+    </build>
+</project>

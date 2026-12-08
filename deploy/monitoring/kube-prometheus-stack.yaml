@@ -1,0 +1,129 @@
+# Settings for the kube-prometheus-stack chart (the Prometheus community's chart, the most common way to install
+# Prometheus on Kubernetes), installed by scripts\k8s-monitoring.ps1 as the release "monitoring" in the namespace
+# "monitoring" (Stage 5). The chart bundles:
+#   Prometheus Operator   a controller (like Strimzi for Kafka) that runs Prometheus from resources: Prometheus,
+#                         PodMonitor, ServiceMonitor, PrometheusRule
+#   Prometheus            the time-series database that scrapes (fetches) metrics every 30 s and evaluates alert rules
+#   Grafana               dashboards on top of Prometheus
+#   kube-state-metrics    turns the state of Kubernetes objects (pods, restarts, Deployments' replicas) into metrics
+#   and, switched OFF here to save memory on the laptop: Alertmanager, node-exporter, the default alert rules, and the
+#   scrapes of control-plane parts kind does not expose.
+# Only what differs from the chart's defaults is written here; "helm show values" prints all of them.
+# The same chart on a real cluster usually keeps everything on, with persistent storage and Alertmanager.
+
+# The chart's own rules, in groups. Two kinds:
+#   recording rules  pre-compute a query every 30 s and store the answer as a new metric (names with colons, such as
+#                    node_namespace_pod_container:container_memory_working_set_bytes). The chart's Kubernetes
+#                    dashboards (Compute Resources / Namespace, Pod, Workload ...) read these; without them their
+#                    panels stay empty.
+#   alerting rules   about 130 alerts for nodes, the control plane, etcd, Kubernetes objects (KubePodCrashLooping ...).
+# Kept here: only the recording groups the Kubernetes dashboards need. All alerting groups off: on kind many would fire
+# for parts that cannot be scraped, and Stage 5 adds its own one alert. Production keeps the alerting groups on (they
+# are the standard Kubernetes alerts), routed through Alertmanager, and switches off single noisy rules by name.
+defaultRules:
+  create: true
+  rules:
+    # recording rules for the Kubernetes "Compute Resources" dashboards: on
+    k8sContainerCpuUsageSecondsTotal: true
+    k8sContainerMemoryCache: true
+    k8sContainerMemoryRss: true
+    k8sContainerMemorySwap: true
+    k8sContainerMemoryWorkingSetBytes: true
+    k8sContainerResource: true
+    k8sPodOwner: true
+    # everything else: off
+    alertmanager: false
+    etcd: false
+    configReloaders: false
+    general: false
+    kubeApiserverAvailability: false
+    kubeApiserverBurnrate: false
+    kubeApiserverHistogram: false
+    kubeApiserverSlos: false
+    kubeControllerManager: false
+    kubelet: false
+    kubeProxy: false
+    kubePrometheusGeneral: false
+    kubePrometheusNodeRecording: false
+    kubernetesApps: false
+    kubernetesResources: false
+    kubernetesStorage: false
+    kubernetesSystem: false
+    kubeSchedulerAlerting: false
+    kubeSchedulerRecording: false
+    kubeStateMetrics: false
+    network: false
+    node: false
+    nodeExporterAlerting: false
+    nodeExporterRecording: false
+    prometheus: false
+    prometheusOperator: false
+    windows: false
+
+# Alertmanager receives firing alerts and routes them (e-mail, Slack, PagerDuty). Off here: alerts are seen in
+# Prometheus and Grafana instead. Production: on, with at least two copies.
+alertmanager:
+  enabled: false
+
+# node-exporter: one pod per node reporting the machine's own CPU, memory, disks. Off: kind's "machines" are containers
+# on one laptop, and Docker Desktop already shows that. Production: on (a DaemonSet).
+nodeExporter:
+  enabled: false
+
+# Control-plane parts that kind does not expose for scraping (they would only show as failing targets).
+kubeEtcd:
+  enabled: false
+kubeScheduler:
+  enabled: false
+kubeControllerManager:
+  enabled: false
+kubeProxy:
+  enabled: false
+
+prometheusOperator:
+  # The operator's admission webhook checks PrometheusRule resources when they are applied, and needs certificates
+  # made by extra Jobs. Off on the laptop for fewer moving parts; production keeps it (a broken rule is then refused
+  # at "helm upgrade" instead of being silently ignored).
+  admissionWebhooks:
+    enabled: false
+  tls:
+    enabled: false
+  resources:
+    requests: { memory: 64Mi, cpu: 50m }
+    limits: { memory: 256Mi }
+
+kube-state-metrics:
+  resources:
+    requests: { memory: 32Mi, cpu: 20m }
+    limits: { memory: 128Mi }
+
+prometheus:
+  prometheusSpec:
+    scrapeInterval: 30s             # how often every target is fetched
+    evaluationInterval: 30s         # how often alert rules are evaluated
+    retention: 2d                   # how long numbers are kept (production: weeks; long-term storage elsewhere)
+    retentionSize: 1GB
+    # No persistent volume: the data lives in the pod and is lost when it is replaced. Fine for a laptop; production
+    # gives Prometheus a PersistentVolumeClaim (storageSpec) or sends the data to long-term storage.
+    resources:
+      requests: { memory: 384Mi, cpu: 100m }
+      limits: { memory: 1Gi }
+    # By default the operator only picks PodMonitors, ServiceMonitors and rules labelled with this release's name.
+    # false: pick them from every namespace whatever their labels, so the eai chart's PodMonitor and rule are found.
+    serviceMonitorSelectorNilUsesHelmValues: false
+    podMonitorSelectorNilUsesHelmValues: false
+    ruleSelectorNilUsesHelmValues: false
+
+grafana:
+  # Empty: the Grafana chart makes a random administrator password and keeps it in the Secret monitoring-grafana
+  # (key admin-password). The stack's default is a fixed, publicly known password; never keep that.
+  adminPassword: ""
+  persistence:
+    enabled: false                  # dashboards come from ConfigMaps (Git), so nothing in Grafana needs a disk
+  resources:
+    requests: { memory: 128Mi, cpu: 50m }
+    limits: { memory: 384Mi }
+  sidecar:
+    dashboards:
+      searchNamespace: ALL          # load dashboard ConfigMaps (label grafana_dashboard: "1") from every namespace
+  defaultDashboardsTimezone: browser

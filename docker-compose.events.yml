@@ -1,0 +1,360 @@
+# Layered over the other two files:
+#   $env:COMPOSE_FILE = 'docker-compose.dev.yml;docker-compose.security.yml;docker-compose.events.yml'
+# Adds Kafka (one broker, KRaft), a one-shot job that creates the topics, and Kafbat UI (Stage 0); the schema
+# registry (Stage 1); change data capture from the outbox (Stage 3): PostgreSQL's logical decoding, a Debezium
+# user, Kafka Connect with the Debezium connector, and a job that registers the connector; usage-service (Stage 4),
+# a consumer of meter-readings-stored with its own database and outbox, read by a second connector; and
+# notification-service (Stage 5), a Python consumer of grid-alerts and usage-alerts with its own database.
+# The network eai-mesh is defined in docker-compose.dev.yml; Compose merges the files.
+
+volumes:
+  kafka_data:                    # Kafka's log files: events survive a restart, and are removed by "down -v"
+    driver: local
+
+services:
+  # Stage 3. The same service as in docker-compose.dev.yml; Compose merges the two definitions, and a command given
+  # here replaces the dev file's. Identical apart from wal_level=logical, which makes PostgreSQL write enough detail
+  # into its write-ahead log for logical decoding (reading row changes back out of the log). Kept in this file so that
+  # the stack without events, and CI's e2e job, run PostgreSQL exactly as before. Changing it restarts PostgreSQL;
+  # the data volume is kept.
+  postgres-db:
+    command: postgres -c log_timezone=Asia/Kolkata -c timezone=Asia/Kolkata -c wal_level=logical
+
+  kafka:
+    image: apache/kafka:4.4.0    # the Apache project's own image; the tag is the Kafka version
+    restart: always
+    environment:
+      # KRaft: this one process is both the broker and the controller (lesson A2). Development only.
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      # A real Kafka cluster ID (16 bytes, base64). Fixed, so the data volume always belongs to this cluster.
+      CLUSTER_ID: hXi-VaW-RWm3gACYjL1qdw
+      # Three doors (lesson A3): INTERNAL for containers, HOST for programs on this machine, CONTROLLER for KRaft.
+      KAFKA_LISTENERS: INTERNAL://:19092,CONTROLLER://:9093,HOST://:9092
+      KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka:19092,HOST://127.0.0.1:9092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,INTERNAL:PLAINTEXT,HOST:PLAINTEXT
+      KAFKA_INTER_BROKER_LISTENER_NAME: INTERNAL
+      KAFKA_LOG_DIRS: /var/lib/kafka/data
+      # Topics are created by kafka/create-topics.sh, never by accident (lesson A4).
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+      # Kafka's own internal topics default to 3 copies, which one broker cannot hold.
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_SHARE_COORDINATOR_STATE_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_SHARE_COORDINATOR_STATE_TOPIC_MIN_ISR: 1
+      # Start a new group's first rebalance at once, instead of waiting 3 seconds for more members.
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_HEAP_OPTS: -Xms512m -Xmx512m
+    ports: ["127.0.0.1:9092:9092"]     # HOST door only, and only on this machine
+    volumes:
+      - kafka_data:/var/lib/kafka/data
+    networks: [eai-mesh]
+    healthcheck:
+      # Healthy when the broker answers a real request on the INTERNAL door.
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:19092 --list > /dev/null"]
+      interval: 10s
+      timeout: 10s
+      retries: 12
+      start_period: 20s
+    deploy:
+      resources:
+        limits:
+          memory: 1g
+
+  # A one-shot job, like db-migrate: creates the topics once Kafka is healthy, then exits with 0.
+  kafka-topics:
+    image: apache/kafka:4.4.0          # the same image, for its scripts
+    restart: "no"
+    entrypoint: ["/bin/bash", "/scripts/create-topics.sh"]
+    volumes:
+      - ./kafka/create-topics.sh:/scripts/create-topics.sh:ro
+    depends_on:
+      kafka: { condition: service_healthy }
+    networks: [eai-mesh]
+
+  kafka-ui:
+    image: ghcr.io/kafbat/kafka-ui:v1.5.0
+    restart: always
+    environment:
+      KAFKA_CLUSTERS_0_NAME: eai-local
+      KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: kafka:19092
+      # Stage 3: Kafbat UI also shows Kafka Connect's connectors, their state and their configuration.
+      KAFKA_CLUSTERS_0_KAFKACONNECT_0_NAME: debezium
+      KAFKA_CLUSTERS_0_KAFKACONNECT_0_ADDRESS: http://kafka-connect:8083
+      DYNAMIC_CONFIG_ENABLED: "false"  # no adding clusters from the web page: configuration lives in this file
+    ports: ["127.0.0.1:8090:8080"]     # Kafbat listens on 8080 inside; 8090 on this machine
+    depends_on:
+      kafka: { condition: service_healthy }
+      kafka-topics: { condition: service_completed_successfully }   # the topics exist before the page shows them
+      # Stage 3: the connectors are registered before the page shows them. Also the dependent that makes "up --wait"
+      # wait for connector-register to finish, instead of stopping at its exit.
+      connector-register: { condition: service_completed_successfully }
+    networks: [eai-mesh]
+    deploy:
+      resources:
+        limits:
+          memory: 512m
+
+  # Apicurio Registry: event schemas and their rules. In-memory storage (H2): empty after every restart, which is
+  # why schema-register below registers the schemas each time the stack starts.
+  schema-registry:
+    image: apicurio/apicurio-registry:3.3.3
+    restart: always
+    environment:
+      # The web page (schema-registry-ui) runs in the browser and calls this API from another address.
+      QUARKUS_HTTP_CORS_ORIGINS: http://127.0.0.1:8086
+    ports: ["127.0.0.1:8085:8080"]
+    networks: [eai-mesh]
+    healthcheck:
+      # /health/ready answers 404 in 3.3.3 (pre-check); the API's own system/info answers 200 once it is up.
+      test: ["CMD-SHELL", "curl -fs http://127.0.0.1:8080/apis/registry/v3/system/info > /dev/null"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 20s
+    deploy:
+      resources:
+        limits:
+          memory: 512m
+
+  # The registry's web page: a static site that calls the API above from the browser.
+  schema-registry-ui:
+    image: apicurio/apicurio-registry-ui:3.3.3
+    restart: always
+    environment:
+      REGISTRY_API_URL: http://127.0.0.1:8085/apis/registry/v3
+    ports: ["127.0.0.1:8086:8080"]
+    depends_on:
+      schema-register: { condition: service_completed_successfully }   # the schema is registered before the page opens
+    networks: [eai-mesh]
+    deploy:
+      resources:
+        limits:
+          memory: 128m
+
+  # A one-shot job, like kafka-topics: registers every event schema with its rules, then exits with 0.
+  schema-register:
+    image: python:3.14-slim          # the same base image as python-validator; the script needs only the standard library
+    restart: "no"
+    working_dir: /repo
+    command: ["python", "scripts/event-schemas.py", "register", "http://schema-registry:8080"]
+    volumes:
+      - ./docs:/repo/docs:ro
+      - ./scripts:/repo/scripts:ro
+    depends_on:
+      schema-registry: { condition: service_healthy }
+    networks: [eai-mesh]
+
+  # Stage 3. A one-shot job: creates Debezium's database user and the publication (debezium/setup-db.sql), then exits.
+  # It runs after db-migrate, because the publication names the outbox table, which the migrations create.
+  debezium-db-setup:
+    image: postgres:16-alpine          # the same image as the database, for its psql client
+    restart: "no"
+    environment:
+      # psql reads these PG* variables as its connection settings: no password on the command line.
+      PGHOST: postgres-db
+      PGUSER: smart_meter_admin
+      PGDATABASE: smart_meter_warehouse
+      PGPASSWORD: ${POSTGRES_PASSWORD:?set in .env}
+      DEBEZIUM_DB_PASSWORD: ${DEBEZIUM_DB_PASSWORD:?set in .env}       # the new user's password, from .env
+    # sh -c runs one shell command. $$ is how a literal $ is written in a Compose file, so the SHELL (not Compose)
+    # expands $DEBEZIUM_DB_PASSWORD and hands it to psql as the variable dbz_password. ON_ERROR_STOP=1: the first
+    # failing statement stops the script with exit code 3, so the job fails visibly.
+    command: ["sh", "-c", "psql -v ON_ERROR_STOP=1 -v dbz_password=\"$$DEBEZIUM_DB_PASSWORD\" -f /scripts/setup-db.sql"]
+    volumes:
+      - ./debezium/setup-db.sql:/scripts/setup-db.sql:ro
+    depends_on:
+      postgres-db: { condition: service_healthy }
+      db-migrate: { condition: service_completed_successfully }     # the outbox table must exist first
+    networks: [eai-mesh]
+
+  # Stage 3. Kafka Connect, with Debezium's connectors built in: the server that runs the outbox connector.
+  # Debezium's own image of Kafka Connect; its entrypoint turns the variables below into Kafka Connect's settings.
+  kafka-connect:
+    image: quay.io/debezium/connect:3.7.1.Final
+    restart: always
+    environment:
+      BOOTSTRAP_SERVERS: kafka:19092               # the INTERNAL door of Kafka
+      GROUP_ID: eai-connect                        # Connect workers with the same group share connectors (one here)
+      # Kafka Connect keeps its own state in three Kafka topics, which it creates itself on first start:
+      CONFIG_STORAGE_TOPIC: connect-configs        # the connectors' configurations
+      OFFSET_STORAGE_TOPIC: connect-offsets        # how far each source connector has read (here: a WAL position)
+      STATUS_STORAGE_TOPIC: connect-status         # each connector's and task's state
+      CONFIG_STORAGE_REPLICATION_FACTOR: 1         # one broker: one copy of each (production: 3)
+      OFFSET_STORAGE_REPLICATION_FACTOR: 1
+      STATUS_STORAGE_REPLICATION_FACTOR: 1
+      HEAP_OPTS: -Xms256m -Xmx512m                 # the JVM's memory, well inside the container's limit
+      # Config providers fill in ${...} placeholders in connector settings when a task starts. EnvVarConfigProvider
+      # reads ${env:NAME} from this container's environment, so the connector file holds no password.
+      CONNECT_CONFIG_PROVIDERS: env
+      CONNECT_CONFIG_PROVIDERS_ENV_CLASS: org.apache.kafka.common.config.provider.EnvVarConfigProvider
+      DEBEZIUM_DB_PASSWORD: ${DEBEZIUM_DB_PASSWORD:?set in .env}
+    ports: ["127.0.0.1:8083:8083"]                 # Kafka Connect's REST API, on this machine only
+    depends_on:
+      kafka: { condition: service_healthy }
+      kafka-topics: { condition: service_completed_successfully }    # every topic the router may choose exists
+      debezium-db-setup: { condition: service_completed_successfully }   # the user and publication exist
+    networks: [eai-mesh]
+    healthcheck:
+      # Healthy when the REST API answers. (Whether the connector runs is checked by connector-register.)
+      test: ["CMD-SHELL", "curl -fs http://127.0.0.1:8083/connectors > /dev/null"]
+      interval: 10s
+      timeout: 5s
+      retries: 18
+      start_period: 30s
+    deploy:
+      resources:
+        limits:
+          memory: 1g
+
+  # Stage 3. A one-shot job, like schema-register: creates or updates every connector of debezium/*-connector.json
+  # (Stage 4: two) and waits until each runs, then exits with 0.
+  connector-register:
+    image: python:3.14-slim
+    restart: "no"
+    working_dir: /repo
+    command: ["python", "scripts/connectors.py", "register", "http://kafka-connect:8083"]
+    volumes:
+      - ./debezium:/repo/debezium:ro
+      - ./scripts:/repo/scripts:ro
+    depends_on:
+      kafka-connect: { condition: service_healthy }
+      # Stage 4: usage-service's connector needs its database's grants and publication, made after its migrations.
+      debezium-usage-setup: { condition: service_completed_successfully }
+    networks: [eai-mesh]
+
+  # Stage 4. A one-shot job: creates usage-service's own database usage and its owner usage_app
+  # (03-java-usage-service/setup/create-database.sql), then exits. Same pattern as debezium-db-setup.
+  usage-db-setup:
+    image: postgres:16-alpine          # for its psql client
+    restart: "no"
+    environment:
+      PGHOST: postgres-db
+      PGUSER: smart_meter_admin        # the server's administrator: only it may create databases and roles here
+      PGDATABASE: smart_meter_warehouse
+      PGPASSWORD: ${POSTGRES_PASSWORD:?set in .env}
+      USAGE_DB_PASSWORD: ${USAGE_DB_PASSWORD:?set in .env}            # usage_app's password, from .env
+    # $$ is a literal $ in a Compose file: the shell expands it and hands it to psql as the variable usage_password.
+    command: ["sh", "-c", "psql -v ON_ERROR_STOP=1 -v usage_password=\"$$USAGE_DB_PASSWORD\" -f /scripts/create-database.sql"]
+    volumes:
+      - ./03-java-usage-service/setup/create-database.sql:/scripts/create-database.sql:ro
+    depends_on:
+      postgres-db: { condition: service_healthy }
+    networks: [eai-mesh]
+
+  # Stage 4. usage-service: consumes meter-readings-stored (group usage-service), keeps daily totals in its own
+  # database, and writes UsageThresholdExceeded to its own outbox when a meter's day crosses the threshold.
+  usage-service:
+    build: { context: ./03-java-usage-service, dockerfile: Dockerfile }
+    restart: always
+    environment:
+      USAGE_DB_HOST: postgres-db                     # the database server's name on eai-mesh; the service builds its JDBC URL
+      USAGE_DB_USER: usage_app
+      USAGE_DB_PASSWORD: ${USAGE_DB_PASSWORD:?set in .env}
+      KAFKA_BOOTSTRAP_SERVERS: kafka:19092           # the INTERNAL door
+      USAGE_THRESHOLD_KWH: "10.0"                    # the day's threshold per meter, in kWh
+      TZ: Asia/Kolkata
+      # The JVM's zone by its current name (the JDBC driver passes it to PostgreSQL), and a heap sized from the
+      # container's memory limit instead of the machine's.
+      JAVA_TOOL_OPTIONS: -Duser.timezone=Asia/Kolkata -XX:MaxRAMPercentage=75
+    ports: ["127.0.0.1:8084:8084"]                   # the read endpoint and /actuator/health, on this machine only
+    depends_on:
+      usage-db-setup: { condition: service_completed_successfully }   # its database and user exist
+      kafka: { condition: service_healthy }
+      kafka-topics: { condition: service_completed_successfully }     # meter-readings-stored exists
+    networks: [eai-mesh]
+    healthcheck:
+      # Spring Boot's health endpoint: UP once the application has started and its database answers.
+      # BusyBox wget, as in the gateway: exit code non-zero on any HTTP error, including 503 (DOWN).
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8084/actuator/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 60s
+    deploy:
+      resources:
+        limits:
+          memory: 768m
+
+  # Stage 4. A one-shot job: lets Debezium read usage-service's outbox (debezium/setup-usage-db.sql). After
+  # usage-service is healthy, because its Flyway migrations create the outbox table; after debezium-db-setup,
+  # because that job creates the role debezium.
+  debezium-usage-setup:
+    image: postgres:16-alpine
+    restart: "no"
+    environment:
+      PGHOST: postgres-db
+      PGUSER: smart_meter_admin
+      PGDATABASE: usage                # this time connected to usage-service's database
+      PGPASSWORD: ${POSTGRES_PASSWORD:?set in .env}
+    command: ["psql", "-v", "ON_ERROR_STOP=1", "-f", "/scripts/setup-usage-db.sql"]
+    volumes:
+      - ./debezium/setup-usage-db.sql:/scripts/setup-usage-db.sql:ro
+    depends_on:
+      usage-service: { condition: service_healthy }
+      debezium-db-setup: { condition: service_completed_successfully }
+    networks: [eai-mesh]
+
+  # Stage 5. A one-shot job: creates notification-service's own database notification and its owner notification_app
+  # (04-python-notification-service/setup/create-database.sql), then exits. The pattern of usage-db-setup.
+  notification-db-setup:
+    image: postgres:16-alpine          # for its psql client
+    restart: "no"
+    environment:
+      PGHOST: postgres-db
+      PGUSER: smart_meter_admin        # the server's administrator: only it may create databases and roles here
+      PGDATABASE: smart_meter_warehouse
+      PGPASSWORD: ${POSTGRES_PASSWORD:?set in .env}
+      NOTIFICATION_DB_PASSWORD: ${NOTIFICATION_DB_PASSWORD:?set in .env}   # notification_app's password, from .env
+    # $$ is a literal $ in a Compose file: the shell expands it and hands it to psql as notification_password.
+    command: ["sh", "-c", "psql -v ON_ERROR_STOP=1 -v notification_password=\"$$NOTIFICATION_DB_PASSWORD\" -f /scripts/create-database.sql"]
+    volumes:
+      - ./04-python-notification-service/setup/create-database.sql:/scripts/create-database.sql:ro
+    depends_on:
+      postgres-db: { condition: service_healthy }
+    networks: [eai-mesh]
+
+  # Stage 5. A one-shot job, like python-validator's db-migrate (ADR-006): Alembic brings notification-service's tables
+  # to the latest migration, as notification_app, then exits. Built from the service's own image.
+  notification-db-migrate:
+    build: { context: ./04-python-notification-service, dockerfile: Dockerfile }
+    command: ["alembic", "upgrade", "head"]
+    restart: "no"
+    environment: &notification-db           # a YAML anchor: the same settings are reused by the service below
+      NOTIFICATION_DB_HOST: postgres-db
+      NOTIFICATION_DB_USER: notification_app
+      NOTIFICATION_DB_PASSWORD: ${NOTIFICATION_DB_PASSWORD:?set in .env}
+    depends_on:
+      notification-db-setup: { condition: service_completed_successfully }   # its database and user exist
+    networks: [eai-mesh]
+
+  # Stage 5. notification-service: consumes grid-alerts and usage-alerts (group notification-service), writes one notice
+  # per event in its own database, dead-letters what cannot be processed to <topic>.DLT.
+  notification-service:
+    build: { context: ./04-python-notification-service, dockerfile: Dockerfile }
+    restart: always
+    environment:
+      <<: *notification-db                  # the three database settings of the anchor above
+      KAFKA_BOOTSTRAP_SERVERS: kafka:19092  # the INTERNAL door
+      TZ: Asia/Kolkata
+    ports: ["127.0.0.1:8087:8087"]          # the read endpoint and /health, on this machine only
+    depends_on:
+      notification-db-migrate: { condition: service_completed_successfully }   # its tables exist
+      kafka: { condition: service_healthy }
+      kafka-topics: { condition: service_completed_successfully }              # its topics and .DLT topics exist
+    networks: [eai-mesh]
+    healthcheck:
+      # /health answers 503 when the database is down or the consumer has stopped. Python is the client, as for
+      # python-validator: the slim image has no curl or wget.
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8087/health', timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+    deploy:
+      resources:
+        limits:
+          memory: 256m

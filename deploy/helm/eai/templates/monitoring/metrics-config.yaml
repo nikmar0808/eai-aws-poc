@@ -1,0 +1,60 @@
+{{- /*
+Stage 5: the rules for the Prometheus JMX exporter inside the Kafka broker and the Kafka Connect pods (Strimzi builds
+the exporter into its images; kafka.yaml and connect.yaml point their metricsConfig at these ConfigMaps).
+JMX is Java's built-in window on a running program's numbers (the same JMX an application-server console read in
+2013). The exporter turns chosen JMX values into Prometheus metrics. Only a few are chosen here, on purpose: a broker
+has thousands, and every one kept costs Prometheus memory.
+  includeObjectNames  which JMX objects to read at all
+  rules               which attributes become metrics, and their names and labels ($1, $2 are the pattern's groups)
+*/}}
+{{- if .Values.monitoring.enabled }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: kafka-metrics
+  labels:
+    {{- include "eai.labels" (dict "ctx" $ "app" "kafka") | nindent 4 }}
+data:
+  kafka-metrics-config.yml: |
+    lowercaseOutputName: true
+    includeObjectNames: ["kafka.server:type=BrokerTopicMetrics,*"]
+    rules:
+      # Per topic: messages and bytes written, bytes read. Counters: they only go up; Grafana shows their rate.
+      - pattern: 'kafka.server<type=BrokerTopicMetrics, name=(MessagesInPerSec|BytesInPerSec|BytesOutPerSec), topic=(.+)><>Count'
+        name: kafka_server_brokertopicmetrics_$1_total
+        type: COUNTER
+        labels:
+          topic: "$2"
+      # The same for the whole broker (no topic label).
+      - pattern: 'kafka.server<type=BrokerTopicMetrics, name=(MessagesInPerSec|BytesInPerSec|BytesOutPerSec)><>Count'
+        name: kafka_server_brokertopicmetrics_$1_total
+        type: COUNTER
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: connect-metrics
+  labels:
+    {{- include "eai.labels" (dict "ctx" $ "app" "kafka-connect") | nindent 4 }}
+data:
+  connect-metrics-config.yml: |
+    lowercaseOutputName: true
+    includeObjectNames: ["kafka.connect:type=connector-task-metrics,*", "kafka.connect:type=source-task-metrics,*"]
+    rules:
+      # Each task's state as a label (running, paused, failed, ...), value 1: "which tasks are not running?" in one query.
+      - pattern: 'kafka.connect<type=connector-task-metrics, connector=(.+), task=(.+)><>status: ([a-z-]+)'
+        name: kafka_connect_connector_status
+        value: 1
+        type: GAUGE
+        labels:
+          connector: "$1"
+          task: "$2"
+          status: "$3"
+      # Records each source task has read from PostgreSQL's change log (a counter).
+      - pattern: 'kafka.connect<type=source-task-metrics, connector=(.+), task=(.+)><>source-record-poll-total'
+        name: kafka_connect_source_task_source_record_poll_total
+        type: COUNTER
+        labels:
+          connector: "$1"
+          task: "$2"
+{{- end }}

@@ -1,0 +1,73 @@
+{{- /*
+java-gateway as a Deployment and its Service, as Stage 1's deploy\k8s\java-gateway.yaml. It loads every key of
+eai-config as an environment variable (envFrom), so a key added under config.extra in the values reaches it too, and
+the checksum/config annotation makes sure it restarts to read it.
+*/}}
+apiVersion: v1
+kind: Service
+metadata:
+  name: java-gateway
+  labels:
+    {{- include "eai.labels" (dict "ctx" $ "app" "java-gateway") | nindent 4 }}
+spec:
+  selector:
+    app: java-gateway
+  ports:
+    - name: http
+      port: 8081
+      targetPort: 8081
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: java-gateway
+  labels:
+    {{- include "eai.labels" (dict "ctx" $ "app" "java-gateway") | nindent 4 }}
+spec:
+  replicas: {{ .Values.javaGateway.replicas }}
+  selector:
+    matchLabels:
+      app: java-gateway
+  template:
+    metadata:
+      labels:
+        {{- include "eai.podLabels" (dict "app" "java-gateway") | nindent 8 }}
+      annotations:
+        checksum/config: {{ include "eai.configChecksum" $ | quote }}
+        checksum/secrets: {{ include "eai.secretChecksum" $ | quote }}
+    spec:
+      containers:
+        - name: java-gateway
+          image: {{ include "eai.image" (dict "ctx" $ "name" "eai-java-gateway") }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          ports:
+            - name: http
+              containerPort: 8081
+          envFrom:
+            - configMapRef:
+                name: eai-config
+          env:
+            - name: SERVER_PORT
+              value: "8081"
+            - name: INTEGRATION_PYTHON_AUTH-TOKEN
+              valueFrom:
+                secretKeyRef: { name: {{ .Values.secretName }}, key: API_SECURITY_TOKEN }
+            - name: JAVA_TOOL_OPTIONS
+              value: -Duser.timezone={{ .Values.timezone }} -XX:MaxRAMPercentage=75
+            - name: SPRINGDOC_ENABLED
+              value: "true"
+          startupProbe:
+            tcpSocket: { port: http }
+            periodSeconds: 5
+            failureThreshold: 24
+          readinessProbe:
+            httpGet: { path: /health, port: http }
+            periodSeconds: 10
+            timeoutSeconds: 3
+          livenessProbe:
+            tcpSocket: { port: http }
+            periodSeconds: 20
+            timeoutSeconds: 3
+            failureThreshold: 3
+          resources:
+            {{- toYaml .Values.javaGateway.resources | nindent 12 }}

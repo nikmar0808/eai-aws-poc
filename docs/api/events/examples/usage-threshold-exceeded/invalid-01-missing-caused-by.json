@@ -1,0 +1,8 @@
+{
+  "event_id": "3d6f0a1e-2b4c-4d5e-8f90-a1b2c3d4e5f6",
+  "occurred_at": "2026-11-25T09:12:00.123456Z",
+  "meter_id": "MTR-0001",
+  "usage_date": "2026-11-25",
+  "threshold_kwh": 10.0,
+  "total_kwh": 10.4
+}

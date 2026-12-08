@@ -1,0 +1,147 @@
+# The chart's default settings (Overview, lesson A12). Every template reads its numbers and names from here, as
+# {{ .Values.<path> }}. Settings that differ between clusters are left empty here and given by a second, smaller file
+# per cluster: values-kind.yaml for the laptop's kind cluster (later values-aws.yaml in POC 6). The command line can
+# override any single value with --set path=value (scripts\k8s-helm.ps1 does that for image.tag).
+# The values reproduce the plain manifests of Stages 1 to 3 exactly; nothing about the running services changes.
+
+# ---- Images built by this project (scripts\k8s-images.ps1) -------------------------------------------------------
+image:
+  registry: ""              # REQUIRED per cluster: where the nodes pull from (values-kind.yaml: localhost:5001)
+  tag: ""                   # REQUIRED at every install or upgrade: one tag per build, the commit's short SHA
+                            # (scripts\k8s-images.ps1 builds and records it; scripts\k8s-helm.ps1 passes it on)
+  # IfNotPresent: a node pulls a tag only once. Safe now that every build has its own tag; with the reused tag "dev"
+  # of Stages 1 to 3 it needed Always (and Strimzi's Connect pod, which uses IfNotPresent, kept a stale copy).
+  pullPolicy: IfNotPresent
+
+# ---- Public images (not built here) -------------------------------------------------------------------------------
+publicImages:
+  postgres: postgres:16-alpine                       # the database, and the psql client in every database Job
+  keycloak: quay.io/keycloak/keycloak:26.6.2
+  schemaRegistry: apicurio/apicurio-registry:3.3.3
+  python: python:3.14-slim                           # the schema-register Job (standard library only)
+
+# ---- Cluster-specific storage ---------------------------------------------------------------------------------------
+storageClass: ""            # REQUIRED per cluster for PostgreSQL's disk: standard on kind, gp3 on EKS, local-path on k3s
+
+# ---- Shared settings --------------------------------------------------------------------------------------------------
+timezone: Asia/Kolkata      # every container runs on India time, as in Compose
+secretName: eai-secrets     # the Secret made from .env by scripts\k8s-helm.ps1; never part of the chart (no password in Git)
+
+# The ConfigMap eai-config (templates\config.yaml). The same keys and values as Stage 1's deploy\k8s\config.yaml.
+config:
+  kcHostname: http://localhost:8180                                           # the issuer name Keycloak writes into tokens
+  jwtIssuer: http://localhost:8180/realms/eai                                 # what the gateway demands in a token's iss
+  jwkSetUri: http://keycloak:8080/realms/eai/protocol/openid-connect/certs    # where the gateway fetches Keycloak's keys
+  jwtAudience: eai-gateway
+  pythonBaseUrl: http://python-validator:8082                                 # where the gateway sends validated batches
+  # Further keys for eai-config, for example a log level (KEY: "value"). java-gateway loads every key of eai-config as
+  # an environment variable (envFrom), so a key added here reaches the gateway at its next start.
+  extra: {}
+
+# ---- PostgreSQL (StatefulSet) -------------------------------------------------------------------------------------------
+postgres:
+  storageSize: 2Gi
+  resources:
+    requests: { memory: 256Mi, cpu: 100m }
+    limits: { memory: 512Mi }
+
+# ---- Keycloak -----------------------------------------------------------------------------------------------------------
+keycloak:
+  resources:
+    requests: { memory: 512Mi, cpu: 200m }
+    limits: { memory: 1Gi }
+
+# ---- The REST services ---------------------------------------------------------------------------------------------------
+pythonValidator:
+  replicas: 2
+  resources:
+    requests: { memory: 128Mi, cpu: 100m }
+    limits: { memory: 256Mi }
+
+javaGateway:
+  replicas: 1
+  resources:
+    requests: { memory: 384Mi, cpu: 200m }
+    limits: { memory: 512Mi }
+
+# ---- The event side ---------------------------------------------------------------------------------------------------------
+schemaRegistry:
+  resources:
+    requests: { memory: 384Mi, cpu: 100m }
+    limits: { memory: 512Mi }
+
+kafka:
+  version: 4.3.2            # the Kafka version Strimzi runs; the Connect image (deploy\kafka-connect\Dockerfile) must match
+  replicas: 1
+  storageSize: 2Gi
+  storageClass: ""          # empty: the cluster's default StorageClass (kind: standard). Set only where the default is wrong
+  resources:
+    requests: { memory: 768Mi, cpu: 200m }
+    limits: { memory: 1Gi }
+  heap: 512m                # -Xms and -Xmx of the broker
+  topicOperatorResources:
+    requests: { memory: 256Mi, cpu: 50m }
+    limits: { memory: 512Mi }
+  # The topics, one KafkaTopic each. name: the resource's name (lower case only); topicName: the real topic name when
+  # it differs (the dead-letter topics end in ".DLT"). retentionMs: how long events are kept.
+  topics:
+    - { name: meter-readings-stored,     partitions: 3, retentionMs: 604800000 }
+    - { name: meter-readings-stored-dlt, topicName: meter-readings-stored.DLT, partitions: 3, retentionMs: 1209600000 }
+    - { name: grid-alerts,               partitions: 3, retentionMs: 604800000 }
+    - { name: grid-alerts-dlt,           topicName: grid-alerts.DLT, partitions: 3, retentionMs: 1209600000 }
+    - { name: usage-alerts,              partitions: 3, retentionMs: 604800000 }
+    - { name: usage-alerts-dlt,          topicName: usage-alerts.DLT, partitions: 3, retentionMs: 1209600000 }
+
+connect:
+  replicas: 1
+  resources:
+    requests: { memory: 768Mi, cpu: 200m }
+    limits: { memory: 1Gi }
+  heapMin: 256m
+  heapMax: 512m
+
+# ---- The consumers ------------------------------------------------------------------------------------------------------------
+usageService:
+  replicas: 1
+  thresholdKwh: "10.0"      # a meter's daily total above this produces UsageThresholdExceeded (the e2e tests rely on 10.0)
+  resources:
+    requests: { memory: 384Mi, cpu: 100m }
+    limits: { memory: 768Mi }
+
+notificationService:
+  replicas: 1
+  resources:
+    requests: { memory: 128Mi, cpu: 50m }
+    limits: { memory: 256Mi }
+
+# ---- The nightly outbox clean-up (CronJob) -------------------------------------------------------------------------------------
+outboxCleanUp:
+  schedule: "13 3 * * *"    # every day at 03:13, India time
+  suspend: false            # true: keep the CronJob but start no runs
+
+# ---- Monitoring (Stage 5) ----------------------------------------------------------------------------------------------------
+# What this chart adds when the cluster has the monitoring stack (scripts\k8s-monitoring.ps1: Prometheus, Grafana and the
+# Prometheus Operator). Off by default: a cluster without the stack has no PodMonitor or PrometheusRule kinds, and the
+# templates also check for those kinds before writing them.
+monitoring:
+  enabled: false
+  # Strimzi's Kafka Exporter: one small pod that reads every consumer group's committed offsets and every partition's
+  # latest offset, and publishes the difference (the lag) as metrics. POC 4's scripts\kafka_lag.py, as a service.
+  kafkaExporter:
+    resources:
+      requests: { memory: 64Mi, cpu: 50m }
+      limits: { memory: 128Mi }
+  # The alert rule (templates\monitoring\rules.yaml): a consumer group more than "threshold" events behind for longer
+  # than "for" fires ConsumerLagHigh.
+  lagAlert:
+    threshold: 10
+    for: 1m
+  # Stage 7: DeadLettersArrived fires when any *.DLT topic received a message within "window", for longer than "for".
+  # The window keeps the alert firing for about ten minutes after one dead letter, long enough to be seen; then it
+  # resolves by itself (the message stays on the topic for its 14 days of retention).
+  deadLetterAlert:
+    window: 10m
+    for: 1m
+  # Stage 7: where each alert's runbook_url points. The templates add the section's anchor (#consumerlaghigh, ...).
+  # main, not develop: a link in an alert must still work after the branch it was written on is gone.
+  runbookUrl: https://github.com/nikmar0808/eai-backend-poc/blob/main/docs/runbooks/k8s-triage.md

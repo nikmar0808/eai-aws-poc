@@ -1,0 +1,3 @@
+# Not sent to Docker when the image is built: build output and the database set-up script, which the image never needs.
+target/
+setup/

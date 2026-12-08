@@ -1,0 +1,85 @@
+{{- /*
+usage-service as a Deployment and Service, as Stage 3's deploy\k8s\usage-service.yaml. New in Stage 4: an init
+container that waits until its database "usage" and user usage_app exist (the Job usage-db-setup, a Helm hook); in
+Stage 3 the deploy script ran that Job first. Flyway, inside the service, still creates the tables at start.
+*/}}
+apiVersion: v1
+kind: Service
+metadata:
+  name: usage-service
+  labels:
+    {{- include "eai.labels" (dict "ctx" $ "app" "usage-service") | nindent 4 }}
+spec:
+  selector:
+    app: usage-service
+  ports:
+    - name: http
+      port: 8084
+      targetPort: 8084
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: usage-service
+  labels:
+    {{- include "eai.labels" (dict "ctx" $ "app" "usage-service") | nindent 4 }}
+spec:
+  replicas: {{ .Values.usageService.replicas }}
+  selector:
+    matchLabels:
+      app: usage-service
+  template:
+    metadata:
+      labels:
+        {{- include "eai.podLabels" (dict "app" "usage-service") | nindent 8 }}
+      annotations:
+        checksum/config: {{ include "eai.configChecksum" $ | quote }}
+        checksum/secrets: {{ include "eai.secretChecksum" $ | quote }}
+    spec:
+      initContainers:
+        # Connects as usage_app to the database usage: succeeds only once both exist.
+        {{- include "eai.waitFor" (dict "ctx" $ "name" "wait-for-usage-db" "check" "psql -tAc 'select 1' >/dev/null 2>&1" "env" (list
+              (dict "name" "PGUSER" "value" "usage_app")
+              (dict "name" "PGDATABASE" "value" "usage")
+              (dict "name" "PGPASSWORD" "valueFrom" (dict "secretKeyRef" (dict "name" .Values.secretName "key" "USAGE_DB_PASSWORD"))))) | nindent 8 }}
+      containers:
+        - name: usage-service
+          image: {{ include "eai.image" (dict "ctx" $ "name" "eai-usage-service") }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          ports:
+            - name: http
+              containerPort: 8084
+          env:
+            - name: USAGE_DB_HOST
+              value: postgres-db
+            - name: USAGE_DB_USER
+              value: usage_app
+            - name: USAGE_DB_PASSWORD
+              valueFrom:
+                secretKeyRef: { name: {{ .Values.secretName }}, key: USAGE_DB_PASSWORD }
+            - name: KAFKA_BOOTSTRAP_SERVERS
+              value: eai-kafka-bootstrap:9092
+            - name: USAGE_THRESHOLD_KWH
+              value: {{ .Values.usageService.thresholdKwh | quote }}
+            - name: TZ
+              valueFrom:
+                configMapKeyRef: { name: eai-config, key: TZ }
+            - name: JAVA_TOOL_OPTIONS
+              value: -Duser.timezone={{ .Values.timezone }} -XX:MaxRAMPercentage=75
+            - name: MANAGEMENT_ENDPOINT_HEALTH_PROBES_ENABLED
+              value: "true"
+          startupProbe:
+            httpGet: { path: /actuator/health/liveness, port: http }
+            periodSeconds: 5
+            failureThreshold: 36
+          readinessProbe:
+            httpGet: { path: /actuator/health/readiness, port: http }
+            periodSeconds: 10
+            timeoutSeconds: 3
+          livenessProbe:
+            httpGet: { path: /actuator/health/liveness, port: http }
+            periodSeconds: 20
+            timeoutSeconds: 3
+            failureThreshold: 3
+          resources:
+            {{- toYaml .Values.usageService.resources | nindent 12 }}

@@ -1,0 +1,75 @@
+# Unit tests for the eai chart's alert rules (POC 5, Stage 7), run by CI's chart-check job with
+#   promtool test rules eai-alerts.test.yaml
+# promtool is Prometheus' own command-line tool. "test rules" feeds the rules made-up time series (input_series),
+# evaluates them on a pretend clock, and compares the alerts that are FIRING at each eval_time with exp_alerts.
+# No Prometheus server and no cluster are involved: it is the JUnit of alert rules.
+# rules.yaml is not in the repository: CI renders the chart's PrometheusRule and writes its spec.groups to a file of
+# that name beside this one (a rules file is {groups: [...]}, not a Kubernetes object).
+# Series notation: 'a b cxN' = the value a, then b, then c repeated N more times, one value per interval (30 s here).
+# An expected alert lists its labels (the expression's labels plus the rule's own, alertname excluded) and all of its
+# annotations, which must match exactly; so a change to an alert's wording or to monitoring.runbookUrl in values.yaml
+# changes this file too.
+rule_files:
+  - rules.yaml
+evaluation_interval: 30s           # how often the pretend Prometheus evaluates the rules (the real one: 30 s too)
+
+tests:
+  # ---- ConsumerLagHigh: lag above 10 for one minute, per group --------------------------------------------------------
+  - interval: 30s
+    input_series:
+      # usage-service: no lag for a minute, then 12 events behind and staying there (the Stage 5 lag drill).
+      - series: 'kafka_consumergroup_lag{consumergroup="usage-service",topic="meter-readings-stored",partition="0"}'
+        values: '0 0 12x14'
+      # notification-service: -1, what the exporter reports for a partition with nothing committed yet. clamp_min
+      # counts it as 0, so this group must never alert.
+      - series: 'kafka_consumergroup_lag{consumergroup="notification-service",topic="grid-alerts",partition="1"}'
+        values: '-1x16'
+    alert_rule_test:
+      # At 1m30s the expression has been true for only 30 s: the alert is pending, and pending alerts are not listed.
+      - eval_time: 1m30s
+        alertname: ConsumerLagHigh
+        exp_alerts: []
+      # At 3m it has been true for 2 minutes, more than "for: 1m": firing, for usage-service only.
+      - eval_time: 3m
+        alertname: ConsumerLagHigh
+        exp_alerts:
+          - exp_labels:
+              consumergroup: usage-service
+              severity: warning
+            exp_annotations:
+              summary: "Consumer group usage-service is 12 events behind"
+              description: "The group has not read its topics' newest events for a while: is the consumer running (kubectl -n eai get pods), and is it failing on events (its log; the .DLT topics)?"
+              runbook_url: "https://github.com/nikmar0808/eai-backend-poc/blob/main/docs/runbooks/k8s-triage.md#consumerlaghigh"
+
+  # ---- DeadLettersArrived: a dead-letter topic grew within the last 10 minutes ---------------------------------------
+  - interval: 30s
+    input_series:
+      # grid-alerts.DLT: empty for 2.5 minutes, then one message (the poison drill), then nothing more.
+      - series: 'kafka_topic_partition_current_offset{topic="grid-alerts.DLT",partition="2"}'
+        values: '0x5 1x40'
+      # An ordinary topic that grows all the time: must not alert (the rule matches only names ending in ".DLT").
+      - series: 'kafka_topic_partition_current_offset{topic="grid-alerts",partition="0"}'
+        values: '0+1x45'
+      # A dead-letter topic that stays empty: must not alert.
+      - series: 'kafka_topic_partition_current_offset{topic="meter-readings-stored.DLT",partition="0"}'
+        values: '0x45'
+    alert_rule_test:
+      # At 2m nothing has arrived yet.
+      - eval_time: 2m
+        alertname: DeadLettersArrived
+        exp_alerts: []
+      # At 5m the message is 2 minutes old: inside the 10-minute window, and the condition has held for over 1 minute.
+      - eval_time: 5m
+        alertname: DeadLettersArrived
+        exp_alerts:
+          - exp_labels:
+              topic: grid-alerts.DLT
+              severity: warning
+            exp_annotations:
+              summary: "Events were dead-lettered on grid-alerts.DLT"
+              description: "A consumer met events it can never process and moved them to this topic. No pod is unhealthy and lag stays at 0, so only this alert shows it. Read the topic's newest messages and their headers, then discard them or fix the cause and replay."
+              runbook_url: "https://github.com/nikmar0808/eai-backend-poc/blob/main/docs/runbooks/k8s-triage.md#deadlettersarrived"
+      # At 20m the message is older than the window: the alert has resolved by itself.
+      - eval_time: 20m
+        alertname: DeadLettersArrived
+        exp_alerts: []
