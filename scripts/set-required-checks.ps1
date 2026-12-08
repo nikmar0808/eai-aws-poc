@@ -22,7 +22,7 @@
 #>
 param(
     [switch]$Apply,                                   # write the rulesets; without it, nothing changes
-    [string]$Repo = 'nikmar0808/eai-backend-poc',     # owner/name of the repository
+    [string]$Repo = 'nikmar0808/eai-aws-poc',         # owner/name of the repository (eai-backend-poc keeps its own copy)
     [string]$SaveBodies = ''                          # a folder: save each request body there (for review)
 )
 $ErrorActionPreference = 'Stop'
