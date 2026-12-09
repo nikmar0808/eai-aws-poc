@@ -14,6 +14,12 @@ locals {
   }
 }
 
+# The HCP Terraform GitHub App, installed on the learner's GitHub account with access to eai-aws-poc only. Installed by
+# hand once (a person must approve it in GitHub); looked up here by the GitHub account's name.
+data "tfe_github_app_installation" "github" {
+  name = var.github_owner
+}
+
 resource "tfe_workspace" "layer" {
   for_each = local.workspaces
 
@@ -24,6 +30,18 @@ resource "tfe_workspace" "layer" {
   terraform_version = var.terraform_version
   auto_apply        = false # every apply waits for a person to confirm the plan
   queue_all_runs    = false # creating the workspace starts no run
+
+  # Only the foundation is VCS-driven: HCP Terraform plans every pull request into develop that touches
+  # infra/foundation, and plans again after the merge, waiting for a person to confirm the apply. The session and EKS
+  # layers stay CLI-driven: they are switched on and off by hand, not by a merge.
+  dynamic "vcs_repo" {
+    for_each = each.key == "foundation" ? [1] : []
+    content {
+      identifier                 = var.github_repository_name
+      branch                     = "develop"
+      github_app_installation_id = data.tfe_github_app_installation.github.id
+    }
+  }
 }
 
 # Where runs execute: "remote" = on HCP Terraform's machines (the organisation's default, written down here so
@@ -65,6 +83,10 @@ resource "tfe_variable" "alert_email" {
   workspace_id = tfe_workspace.layer["foundation"].id
   category     = "terraform"
   key          = "alert_email"
-  value        = var.alert_email
   sensitive    = true # write-only in HCP's screens and API; the run itself still uses the value normally
+
+  # Write-only: Terraform hands the value to HCP Terraform but never keeps it in this layer's state. Because Terraform
+  # cannot compare a value it never kept, a new address is sent only when value_wo_version is raised (1 -> 2 ...).
+  value_wo         = var.alert_email
+  value_wo_version = 1
 }

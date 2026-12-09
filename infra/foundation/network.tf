@@ -81,6 +81,10 @@ resource "aws_security_group" "machine" {
   tags        = merge(local.tags, { Name = "eai-aws-poc-machine" })
 }
 
+# Accepted Trivy finding AVD-AWS-0104 (CRITICAL, unrestricted egress): the machine needs outbound access to anywhere
+# (image pulls, Systems Manager, k3s and Helm downloads), and there is no NAT gateway or proxy to narrow it (Stage 1A,
+# A7). The ignore lapses on its date, and iac-check fails again until the decision is renewed or the rule narrowed.
+#trivy:ignore:AVD-AWS-0104:exp:2027-03-31
 resource "aws_vpc_security_group_egress_rule" "machine_all" {
   security_group_id = aws_security_group.machine.id
   description       = "All outbound: image pulls, Systems Manager, k3s and Helm downloads"
