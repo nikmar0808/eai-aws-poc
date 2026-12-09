@@ -21,11 +21,17 @@ name: CI
 # cluster on the runner: the chart installed from nothing, the health check, the e2e suite, an unchanged upgrade).
 # Added in POC 5, Stage 8: the Kafka Connect image in image-scan, with its own ignore file. chart-check, k8s-kind and the
 # Connect image scan became required checks on develop and main (scripts/set-required-checks.ps1 holds the list).
+# Added in POC 6, Stage 1B (eai-aws-poc): CI runs on pull requests and on pushes to develop and main only, no longer
+# on feature-branch pushes. A changes job (a path filter) lets the build/test jobs, e2e and k8s-kind skip when only
+# infra/, Markdown or the AWS/HCP scripts changed; image-scan then skips its steps, not the job, so that each of its
+# five required names still reports. iac-check (terraform fmt and validate, Trivy's config scan) checks infra/.
+# publish, after a merge into develop that changed the application, signs in to AWS through OIDC and pushes the five
+# images and the Helm chart to ECR. Every change was pre-checked in a scratch repository (Stage 1B, rounds 1 to 3).
 
 
 on:
   push:
-    branches: ["**"]
+    branches: [develop, main]       # POC 6: no longer every branch; a feature branch is checked by its pull request
   pull_request:
     branches: [develop, main]
 
@@ -33,12 +39,47 @@ permissions:
   contents: read
 
 jobs:
+  # POC 6, Stage 1B: does this change touch the application, or only infra/, Markdown and the AWS/HCP scripts? The
+  # answer, app=true or app=false, decides whether the heavy jobs run. Conservative on purpose: any other file, the
+  # workflow files included, counts as an application change, and a pull request into main always runs everything.
+  changes:
+    runs-on: ubuntu-latest
+    permissions: { contents: read, pull-requests: read }   # a pull request's file list comes from GitHub's API
+    outputs:
+      app: ${{ steps.decide.outputs.app }}
+    steps:
+      - uses: actions/checkout@v7
+      - id: filter
+        uses: dorny/paths-filter@v4
+        with:
+          # On a push, compare with the branch's own previous commit: naming the pushed branch as the base does that.
+          # Without it, a push to develop is compared with main, the default branch, and almost always counts as an
+          # application change (Stage 1B pre-check, round 2). On a pull request the base is the pull request's own.
+          base: ${{ github.event_name == 'push' && github.ref_name || '' }}
+          list-files: shell
+          predicate-quantifier: every   # a file counts only if it matches every line: anything, and none of the exclusions
+          filters: |
+            app:
+              - '**'
+              - '!infra/**'
+              - '!**/*.md'
+              - '!scripts/aws-*.ps1'
+              - '!scripts/hcp-*.ps1'
+              - '!.terraformignore'
+      - id: decide
+        env:
+          APP: ${{ steps.filter.outputs.app }}
+          FILES: ${{ steps.filter.outputs.app_files }}
+          BASE: ${{ github.base_ref }}
+        run: |
+          echo "files that count as application changes: ${FILES:-none}"
+          if [ "$BASE" = "main" ]; then APP=true; echo "pull request into main (a promotion): everything runs"; fi
+          echo "app=$APP" >> "$GITHUB_OUTPUT"
+          echo "app=$APP"
+
   secret-scan:
     runs-on: ubuntu-latest
-    if: >
-      github.event_name == 'pull_request' ||
-      (github.event_name == 'push' &&
-        (github.ref == 'refs/heads/develop' || startsWith(github.ref, 'refs/heads/feature/')))
+    if: github.event_name == 'pull_request' || github.ref == 'refs/heads/develop'
     steps:
       - uses: actions/checkout@v7
         with: { fetch-depth: 0 }
@@ -69,10 +110,7 @@ jobs:
 
   dependency-scan:
     runs-on: ubuntu-latest
-    if: >
-      github.event_name == 'pull_request' ||
-      (github.event_name == 'push' &&
-        (github.ref == 'refs/heads/develop' || startsWith(github.ref, 'refs/heads/feature/')))
+    if: github.event_name == 'pull_request' || github.ref == 'refs/heads/develop'
     permissions: { contents: read, security-events: write }
     steps:
       - uses: actions/checkout@v7
@@ -106,10 +144,7 @@ jobs:
 
   contract-lint:
     runs-on: ubuntu-latest
-    if: >
-      github.event_name == 'pull_request' ||
-      (github.event_name == 'push' &&
-        (github.ref == 'refs/heads/develop' || startsWith(github.ref, 'refs/heads/feature/')))
+    if: github.event_name == 'pull_request' || github.ref == 'refs/heads/develop'
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7
@@ -140,12 +175,12 @@ jobs:
           python scripts/check-event-examples.py
 
   java-build-test:
-    needs: [secret-scan, dependency-scan]
+    needs: [changes, secret-scan, dependency-scan]
     runs-on: ubuntu-latest
+    # POC 6: skipped when the changes job finds no application change (only infra/, Markdown, AWS/HCP scripts).
     if: >
-      github.event_name == 'pull_request' ||
-      (github.event_name == 'push' &&
-        (github.ref == 'refs/heads/develop' || startsWith(github.ref, 'refs/heads/feature/')))
+      (github.event_name == 'pull_request' || github.ref == 'refs/heads/develop') &&
+      needs.changes.outputs.app == 'true'
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-java@v6
@@ -160,12 +195,12 @@ jobs:
           if-no-files-found: ignore
           
   python-build-test:
-    needs: [secret-scan, dependency-scan]
+    needs: [changes, secret-scan, dependency-scan]
     runs-on: ubuntu-latest
+    # POC 6: skipped when the changes job finds no application change (only infra/, Markdown, AWS/HCP scripts).
     if: >
-      github.event_name == 'pull_request' ||
-      (github.event_name == 'push' &&
-        (github.ref == 'refs/heads/develop' || startsWith(github.ref, 'refs/heads/feature/')))
+      (github.event_name == 'pull_request' || github.ref == 'refs/heads/develop') &&
+      needs.changes.outputs.app == 'true'
     services:
       postgres:
         image: postgres:16-alpine
@@ -220,12 +255,12 @@ jobs:
   # GitHub's ubuntu-latest runners have Docker, so Testcontainers starts a real Kafka and PostgreSQL here as it does on
   # the learner's machine; no services: block is needed.
   usage-build-test:
-    needs: [secret-scan, dependency-scan]
+    needs: [changes, secret-scan, dependency-scan]
     runs-on: ubuntu-latest
+    # POC 6: skipped when the changes job finds no application change (only infra/, Markdown, AWS/HCP scripts).
     if: >
-      github.event_name == 'pull_request' ||
-      (github.event_name == 'push' &&
-        (github.ref == 'refs/heads/develop' || startsWith(github.ref, 'refs/heads/feature/')))
+      (github.event_name == 'pull_request' || github.ref == 'refs/heads/develop') &&
+      needs.changes.outputs.app == 'true'
     steps:
       - uses: actions/checkout@v7            # the whole repository: the tests read the contracts in docs/api
       - uses: actions/setup-java@v6
@@ -242,12 +277,12 @@ jobs:
   # POC 4, Stage 5: the fourth service. The same three gates as python-build-test (ruff, mypy at zero, pytest with a
   # coverage gate), with no services: block: testcontainers-python starts its own PostgreSQL and Kafka in Docker.
   notification-build-test:
-    needs: [secret-scan, dependency-scan]
+    needs: [changes, secret-scan, dependency-scan]
     runs-on: ubuntu-latest
+    # POC 6: skipped when the changes job finds no application change (only infra/, Markdown, AWS/HCP scripts).
     if: >
-      github.event_name == 'pull_request' ||
-      (github.event_name == 'push' &&
-        (github.ref == 'refs/heads/develop' || startsWith(github.ref, 'refs/heads/feature/')))
+      (github.event_name == 'pull_request' || github.ref == 'refs/heads/develop') &&
+      needs.changes.outputs.app == 'true'
     defaults:
       run:
         working-directory: 04-python-notification-service
@@ -276,8 +311,12 @@ jobs:
   # reaches develop. fail-fast is off so that one vulnerable image does not hide the result for the other.
   image-scan:
     name: image-scan (${{ matrix.image }})
-    needs: [java-build-test, python-build-test, usage-build-test, notification-build-test]
-    if: github.event_name == 'pull_request'
+    needs: [changes, java-build-test, python-build-test, usage-build-test, notification-build-test]
+    # POC 6: the job always runs on a pull request, even when the build/test jobs were skipped (!failure() replaces
+    # "every needed job succeeded"), because the five names are required checks: a matrix job skipped as a whole
+    # reports once, as "image-scan (${{ matrix.image }})", and the five named checks would never arrive (Stage 1B
+    # pre-check). Its steps decide whether there is anything to build.
+    if: ${{ github.event_name == 'pull_request' && !failure() && !cancelled() }}
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -292,9 +331,14 @@ jobs:
           # its own: an ID accepted there must not hide the same ID in the four service images (deploy/kafka-connect/.trivyignore).
           - { image: eai-kafka-connect,    context: deploy/kafka-connect, ignore: deploy/kafka-connect/.trivyignore }
     steps:
-      - uses: actions/checkout@v7
-      - run: docker build -t ${{ matrix.image }}:pr ./${{ matrix.context }}
-      - uses: aquasecurity/trivy-action@v0.36.0
+      - if: needs.changes.outputs.app != 'true'
+        run: echo "No application change in this pull request, so there is no image to scan."
+      - if: needs.changes.outputs.app == 'true'
+        uses: actions/checkout@v7
+      - if: needs.changes.outputs.app == 'true'
+        run: docker build -t ${{ matrix.image }}:pr ./${{ matrix.context }}
+      - if: needs.changes.outputs.app == 'true'
+        uses: aquasecurity/trivy-action@v0.36.0
         with:
           image-ref: ${{ matrix.image }}:pr
           severity: CRITICAL,HIGH
@@ -309,7 +353,7 @@ jobs:
   # notification-service). Twenty services, nine of them one-shot jobs.
   e2e:
     # Start only after every service's own tests have passed: no point building a stack for broken code.
-    needs: [java-build-test, python-build-test, usage-build-test, notification-build-test]
+    needs: [changes, java-build-test, python-build-test, usage-build-test, notification-build-test]
     runs-on: ubuntu-latest
     timeout-minutes: 40        # a hung stack costs 40 minutes, not the default six hours (Stage 6: a bigger stack)
     # COMPOSE_FILE: every docker compose command of this job uses the three files, as on the learner's machine.
@@ -317,10 +361,10 @@ jobs:
     env:
       COMPOSE_FILE: docker-compose.dev.yml:docker-compose.security.yml:docker-compose.events.yml
     # Same triggers as python-build-test (Step 1 decides whether these four lines stay).
+    # POC 6: skipped when the changes job finds no application change (only infra/, Markdown, AWS/HCP scripts).
     if: >
-      github.event_name == 'pull_request' ||
-      (github.event_name == 'push' &&
-        (github.ref == 'refs/heads/develop' || startsWith(github.ref, 'refs/heads/feature/')))
+      (github.event_name == 'pull_request' || github.ref == 'refs/heads/develop') &&
+      needs.changes.outputs.app == 'true'
     steps:
       - uses: actions/checkout@v7          # fetch the pull request's code onto the runner
       - name: Create .env with throw-away random values
@@ -407,10 +451,7 @@ jobs:
   # the monitoring templates (which check for the Prometheus Operator's kinds first) are rendered and checked too.
   chart-check:
     runs-on: ubuntu-latest
-    if: >
-      github.event_name == 'pull_request' ||
-      (github.event_name == 'push' &&
-        (github.ref == 'refs/heads/develop' || startsWith(github.ref, 'refs/heads/feature/')))
+    if: github.event_name == 'pull_request' || github.ref == 'refs/heads/develop'
     env:
       HELM_VERSION: v4.3.0                                        # the laptop's Helm; pinned, so a new release cannot
       PROMETHEUS_IMAGE: quay.io/prometheus/prometheus:v3.16.0     # change a result. promtool ships in Prometheus' image
@@ -467,13 +508,13 @@ jobs:
   # release was adopted from running objects in Stage 4). Measured in the Stage 7 pre-check: about 10 minutes, peak
   # about 5 GB of the runner's 16 GB.
   k8s-kind:
-    needs: [chart-check, java-build-test, python-build-test, usage-build-test, notification-build-test]
+    needs: [changes, chart-check, java-build-test, python-build-test, usage-build-test, notification-build-test]
     runs-on: ubuntu-latest
     timeout-minutes: 40
+    # POC 6: skipped when the changes job finds no application change (only infra/, Markdown, AWS/HCP scripts).
     if: >
-      github.event_name == 'pull_request' ||
-      (github.event_name == 'push' &&
-        (github.ref == 'refs/heads/develop' || startsWith(github.ref, 'refs/heads/feature/')))
+      (github.event_name == 'pull_request' || github.ref == 'refs/heads/develop') &&
+      needs.changes.outputs.app == 'true'
     env:
       KIND_VERSION: v0.33.0           # the laptop's versions (POC 5 tracker); the runner image's own copies change weekly
       KUBECTL_VERSION: v1.36.1
@@ -524,7 +565,7 @@ jobs:
                       eai-kafka-connect:deploy/kafka-connect eai-usage-service:03-java-usage-service \
                       eai-notification-service:04-python-notification-service; do
             name=${pair%%:*}; dir=${pair#*:}
-            docker build -q -t "localhost:${REGISTRY_PORT}/$name:$TAG" "$dir"
+            docker build -t "localhost:${REGISTRY_PORT}/$name:$TAG" "$dir"   # POC 6: no -q, so a failed build shows why
             docker push -q "localhost:${REGISTRY_PORT}/$name:$TAG"
           done
           echo "images $(( $(date +%s) - STARTED ))" >> "$RUNNER_TEMP/times.txt"
@@ -606,3 +647,110 @@ jobs:
             echo '### k8s-kind: seconds since the job started'; echo '```'; cat "$RUNNER_TEMP/times.txt" 2>/dev/null; echo '```'
             echo '### Memory'; echo '```'; free -m; docker stats --no-stream --format 'table {{.Name}}\t{{.MemUsage}}'; echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
+
+  # POC 6, Stage 1B: the Terraform code in infra/, checked without HCP Terraform and without AWS. fmt: the formatting
+  # terraform fmt would write. validate: each layer is internally consistent (types, references, provider schemas);
+  # -backend=false skips the cloud block, so no token is needed. Trivy's config scan: misconfigurations by AWS's
+  # rules; HIGH and CRITICAL fail the job. A deliberate exception is written next to its resource as
+  # "#trivy:ignore:<ID>:exp:<date>", with its reason, and lapses on that date (network.tf).
+  iac-check:
+    runs-on: ubuntu-latest
+    if: github.event_name == 'pull_request' || github.ref == 'refs/heads/develop'
+    steps:
+      - uses: actions/checkout@v7
+      - uses: hashicorp/setup-terraform@v4
+        with: { terraform_version: 1.15.8, terraform_wrapper: false }   # the laptop's and the workspaces' version
+      - name: terraform fmt
+        run: terraform fmt -check -recursive -diff infra
+      - name: terraform validate, each layer, without HCP Terraform
+        run: |
+          set -e
+          for d in infra/*/; do
+            ls "$d"*.tf > /dev/null 2>&1 || continue      # a layer folder with no .tf file yet is skipped
+            echo "== $d"
+            terraform -chdir="$d" init -backend=false -input=false -no-color
+            terraform -chdir="$d" validate -no-color
+          done
+      # Every finding, for the log: LOW and MEDIUM are known free-tier choices (no customer-managed KMS key on ECR, no
+      # VPC flow logs) and do not fail the job.
+      - name: Trivy config scan, every severity (report only)
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          scan-type: config
+          scan-ref: infra
+          severity: CRITICAL,HIGH,MEDIUM,LOW
+          exit-code: 0
+          format: table
+      - name: Trivy config scan, the gate (HIGH and CRITICAL fail the job)
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          scan-type: config
+          scan-ref: infra
+          severity: CRITICAL,HIGH
+          exit-code: 1
+          format: table
+
+  # POC 6, Stage 1B: after a merge into develop that changed the application, the five images and the Helm chart go to
+  # ECR. No AWS key exists: the job asks GitHub for an OIDC token, and AWS exchanges it for one hour of the role
+  # eai-aws-poc-ci, whose trust accepts only this repository's develop and main (a pull request is refused: pre-check).
+  # Tags are 12 characters of the commit SHA and ECR's tags are immutable, so a tag already there is skipped, never
+  # overwritten. Not a required check: it runs after the merge.
+  publish:
+    needs: [changes, secret-scan, dependency-scan, contract-lint, java-build-test, python-build-test, usage-build-test,
+            notification-build-test, e2e, chart-check, k8s-kind, iac-check]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/develop' && needs.changes.outputs.app == 'true'
+    runs-on: ubuntu-latest
+    permissions: { id-token: write, contents: read }   # id-token: write lets the job ask GitHub for its OIDC token
+    env:
+      PREFIX: eai-aws-poc                              # the ECR repositories' common prefix (infra/foundation/ecr.tf)
+      HELM_VERSION: v4.3.0                             # the laptop's Helm, as chart-check
+    steps:
+      - uses: actions/checkout@v7
+      - uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ vars.AWS_CI_ROLE_ARN }}  # a repository variable, not a secret: an ARN grants nothing by itself
+          aws-region: ap-south-1
+          role-session-name: publish-${{ github.run_id }}   # shows in CloudTrail which run used the role
+      - id: ecr
+        uses: aws-actions/amazon-ecr-login@v2          # docker login to the account's registry, with a 12-hour pass
+      - name: Build and push the five images (a tag already there is skipped)
+        env:
+          REGISTRY: ${{ steps.ecr.outputs.registry }}
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_SHA:0:12}"
+          echo "TAG=$TAG" >> "$GITHUB_ENV"
+          for pair in eai-java-gateway:01-java-ingestion-service eai-python-validator:02-python-transformation-api \
+                      eai-usage-service:03-java-usage-service eai-notification-service:04-python-notification-service \
+                      eai-kafka-connect:deploy/kafka-connect; do
+            name=${pair%%:*}; dir=${pair#*:}
+            if aws ecr describe-images --repository-name "$PREFIX/$name" --image-ids imageTag="$TAG" > /dev/null 2>&1; then
+              echo "image $name:$TAG already there, skipped"; continue
+            fi
+            # --provenance=false: one image manifest per tag, not an index plus an untagged attestation, which the
+            # lifecycle rule for untagged images could expire from under the tag (pre-check, round 2).
+            # One retry after 30 s: Maven Central refused a download inside the gateway's build once in the pre-check
+            # and once in Stage 0; a second failure fails the job.
+            docker build --provenance=false -t "$REGISTRY/$PREFIX/$name:$TAG" "$dir" || \
+              { echo "::warning::build of $name failed; one retry in 30 s"; sleep 30; docker build --provenance=false -t "$REGISTRY/$PREFIX/$name:$TAG" "$dir"; }
+            docker push "$REGISTRY/$PREFIX/$name:$TAG"
+            echo "image $name:$TAG pushed"
+          done
+      - name: Push the chart as an OCI artefact (a version already there is skipped)
+        env:
+          REGISTRY: ${{ steps.ecr.outputs.registry }}
+        run: |
+          set -euo pipefail
+          curl -fsSL "https://get.helm.sh/helm-${HELM_VERSION}-linux-amd64.tar.gz" | tar -xz -C "$RUNNER_TEMP" linux-amd64/helm
+          H="$RUNNER_TEMP/linux-amd64/helm"
+          # A chart version is SemVer and ECR's tags are immutable, so the chart's own 0.1.0 cannot be pushed twice: each
+          # build is 0.1.0-sha-<tag>, a pre-release of 0.1.0 named after the commit (its appVersion is the image tag).
+          BASEV=$(awk '/^version:/{print $2}' deploy/helm/eai/Chart.yaml)
+          VERSION="${BASEV}-sha-${TAG}"
+          if aws ecr describe-images --repository-name "$PREFIX/charts/eai" --image-ids imageTag="$VERSION" > /dev/null 2>&1; then
+            echo "chart eai:$VERSION already there, skipped"; exit 0
+          fi
+          "$H" package deploy/helm/eai --version "$VERSION" --app-version "$TAG" -d "$RUNNER_TEMP"
+          aws ecr get-login-password --region ap-south-1 | "$H" registry login --username AWS --password-stdin "$REGISTRY"
+          "$H" push "$RUNNER_TEMP/eai-$VERSION.tgz" "oci://$REGISTRY/$PREFIX/charts"
+          echo "chart eai:$VERSION pushed" | tee -a "$GITHUB_STEP_SUMMARY"

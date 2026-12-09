@@ -1,0 +1,22 @@
+# .terraformignore: what Terraform must NOT upload to HCP Terraform when a run starts from the laptop
+# (a CLI-driven run uploads the repository root, because the workspaces' working directories are infra/<layer>).
+# Terraform ignores .git/ and .terraform/ by itself; it does NOT read .gitignore, so everything private is listed here.
+# Passwords and local settings: never leave the laptop.
+.env
+.env.*
+**/*.tfstate
+**/*.tfstate.*
+# Build output and local tool folders: large and useless to Terraform.
+**/target/
+**/node_modules/
+**/.venv/
+**/__pycache__/
+**/.pytest_cache/
+**/.mypy_cache/
+**/.ruff_cache/
+**/htmlcov/
+.vscode/
+misc/
+*.zip
+*.pdf
+*.pem
