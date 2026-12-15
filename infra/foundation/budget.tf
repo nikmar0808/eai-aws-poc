@@ -46,4 +46,14 @@ resource "aws_budgets_budget" "monthly" {
       subscriber_email_addresses = [var.alert_email]
     }
   }
+
+  # Since about 15 Dec 2026, AWS's answer to "which notifications does this budget have?" leaves out each one's
+  # threshold type (PERCENTAGE). The AWS provider (6.75.0) then cannot match AWS's four alerts with these four, reads
+  # them as missing, and plans to create them again, which would fail or duplicate them. The alerts were checked with
+  # the AWS CLI on 15 Dec: all four present, state OK, the right address. So Terraform keeps managing the budget
+  # (limit, cost types) but stops comparing its alerts. A change to the alerts now needs this line removed for that
+  # change, or a newer provider that reads the answer correctly; check after each provider upgrade.
+  lifecycle {
+    ignore_changes = [notification]
+  }
 }

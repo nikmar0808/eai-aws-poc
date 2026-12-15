@@ -1,0 +1,42 @@
+# What is particular to the AWS machine (POC 6, Stage 2), given on top of values.yaml with -f, as values-kind.yaml is
+# for the laptop. Only settings that differ between clusters belong here. scripts\aws-stack.ps1 -Step Install copies
+# this file to the machine and installs the chart from ECR with it.
+
+# Where the machine pulls this project's images: ECR, <registry>/eai-aws-poc/<image>:<tag>. The machine signs in with its
+# role through the ECR credential helper (no password, no pull secret).
+image:
+  registry: 591019227587.dkr.ecr.ap-south-1.amazonaws.com/eai-aws-poc
+
+# k3s's StorageClass: a folder on the machine's own disk (gone with the machine at the end of a session).
+storageClass: local-path
+
+# The monitoring stack runs on the machine (scripts\aws-stack.ps1 installs it before the chart).
+monitoring:
+  enabled: true
+  kafkaExporter:
+    resources: { requests: { cpu: 25m } } # 50m in values.yaml
+
+# CPU REQUESTS, lowered from measurement. A request is a reservation the scheduler counts before it places a pod, not
+# a limit on use. With values.yaml's requests the stack reserved 1920m of the machine's 2000m and Prometheus could
+# not be placed ("Insufficient cpu"), while the pods USED 215m (Stage 2 pre-check, round 2). With these, the whole
+# stack with monitoring reserves 1195m and uses about 243m. Memory requests and all limits stay as in values.yaml.
+postgres:
+  resources: { requests: { cpu: 50m } }     # 100m in values.yaml
+keycloak:
+  resources: { requests: { cpu: 100m } }    # 200m
+pythonValidator:
+  replicas: 1                               # 2 in values.yaml: one machine gains nothing from a second copy
+  resources: { requests: { cpu: 50m } }     # 100m
+javaGateway:
+  resources: { requests: { cpu: 100m } }    # 200m
+schemaRegistry:
+  resources: { requests: { cpu: 50m } }     # 100m
+kafka:
+  resources: { requests: { cpu: 100m } }    # 200m
+  topicOperatorResources: { requests: { cpu: 25m } } # 50m
+connect:
+  resources: { requests: { cpu: 100m } }    # 200m
+usageService:
+  resources: { requests: { cpu: 50m } }     # 100m
+notificationService:
+  resources: { requests: { cpu: 25m } }     # 50m
