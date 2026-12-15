@@ -4,19 +4,19 @@
 # librdkafka 2.16.0, so the image needs no system package for Kafka.
 confluent-kafka==2.16.2
 # PostgreSQL: psycopg 3 and its compiled part (no compiler or libpq package needed in the image).
-psycopg==3.3.9
-psycopg-binary==3.3.9
+psycopg==3.3.10
+psycopg-binary==3.3.10
 # Not imported by this code: FastAPI 0.165 requires it (pip show: Required-by fastapi). Pinned all the same, so the
 # image is the same on every build.
 opentelemetry-api==1.45.2
 # The read endpoint and /health.
-fastapi==0.165.2
+fastapi==0.168.0
 starlette==1.10.0
-uvicorn==0.55.0
+uvicorn==0.56.0
 h11==0.16.0
 click==8.5.1
 anyio==4.16.0
-idna==3.21
+idna==3.22
 annotated-doc==0.0.7
 # Settings from environment variables, validated at start-up.
 pydantic==2.14.4
