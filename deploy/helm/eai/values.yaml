@@ -40,6 +40,10 @@ config:
 
 # ---- PostgreSQL (StatefulSet) -------------------------------------------------------------------------------------------
 postgres:
+  # true: the chart runs its own PostgreSQL (the StatefulSet postgres-db; kind on the laptop and in CI).
+  # false: no PostgreSQL in the cluster; every pod, Job and connector uses postgres.host instead (AWS: RDS, POC 6 Stage 3).
+  enabled: true
+  host: ""                  # only with enabled: false; the database's address, given at install (--set-string postgres.host=...)
   storageSize: 2Gi
   resources:
     requests: { memory: 256Mi, cpu: 100m }
@@ -91,6 +95,11 @@ kafka:
     - { name: grid-alerts-dlt,           topicName: grid-alerts.DLT, partitions: 3, retentionMs: 1209600000 }
     - { name: usage-alerts,              partitions: 3, retentionMs: 604800000 }
     - { name: usage-alerts-dlt,          topicName: usage-alerts.DLT, partitions: 3, retentionMs: 1209600000 }
+    # POC 6, Stage 3: each connector's heartbeat records (heartbeat.interval.ms in templates\kafka\connect.yaml) go to
+    # __debezium-heartbeat.<topic.prefix>. The broker creates no topic by itself (auto.create.topics.enable: false), so
+    # they are made here like the others. Nothing reads them; one day is kept.
+    - { name: debezium-heartbeat-eai,    topicName: __debezium-heartbeat.eai,   partitions: 1, retentionMs: 86400000 }
+    - { name: debezium-heartbeat-usage,  topicName: __debezium-heartbeat.usage, partitions: 1, retentionMs: 86400000 }
 
 connect:
   replicas: 1

@@ -70,7 +70,7 @@ spec:
   class: io.debezium.connector.postgresql.PostgresConnector
   tasksMax: 1
   config:
-    database.hostname: postgres-db
+    database.hostname: {{ include "eai.pgHost" $ }}
     database.port: 5432
     database.dbname: smart_meter_warehouse
     database.user: debezium
@@ -83,6 +83,13 @@ spec:
     table.include.list: public.outbox
     snapshot.mode: no_data
     tombstones.on.delete: false
+    # POC 6, Stage 3 (pre-check rounds 2b and 2c). An idle database's change log still grows: RDS writes 64 MB every 5
+    # minutes of its own, and a connector confirms a position only when its own tables change, so its slot held the log
+    # back without end (765 MB after an hour). The three settings below keep the slot moving; proven on RDS 16.16 with
+    # Debezium 3.7.1, and harmless on the chart's own PostgreSQL (kind, CI).
+    heartbeat.interval.ms: 60000                  # every minute, a heartbeat record to __debezium-heartbeat.<topic.prefix>
+    lsn.flush.mode: connector_and_driver          # with nothing of its own to confirm, the driver confirms the server's position
+    offset.mismatch.strategy: trust_greater_lsn   # after a restart, start from the later of the saved position and the slot's
     key.converter: org.apache.kafka.connect.storage.StringConverter
     value.converter: org.apache.kafka.connect.json.JsonConverter
     value.converter.schemas.enable: false
@@ -104,7 +111,7 @@ spec:
   class: io.debezium.connector.postgresql.PostgresConnector
   tasksMax: 1
   config:
-    database.hostname: postgres-db
+    database.hostname: {{ include "eai.pgHost" $ }}
     database.port: 5432
     database.dbname: usage
     database.user: debezium
@@ -117,6 +124,13 @@ spec:
     table.include.list: public.outbox
     snapshot.mode: initial
     tombstones.on.delete: false
+    # POC 6, Stage 3 (pre-check rounds 2b and 2c). An idle database's change log still grows: RDS writes 64 MB every 5
+    # minutes of its own, and a connector confirms a position only when its own tables change, so its slot held the log
+    # back without end (765 MB after an hour). The three settings below keep the slot moving; proven on RDS 16.16 with
+    # Debezium 3.7.1, and harmless on the chart's own PostgreSQL (kind, CI).
+    heartbeat.interval.ms: 60000                  # every minute, a heartbeat record to __debezium-heartbeat.<topic.prefix>
+    lsn.flush.mode: connector_and_driver          # with nothing of its own to confirm, the driver confirms the server's position
+    offset.mismatch.strategy: trust_greater_lsn   # after a restart, start from the later of the saved position and the slot's
     key.converter: org.apache.kafka.connect.storage.StringConverter
     value.converter: org.apache.kafka.connect.json.JsonConverter
     value.converter.schemas.enable: false

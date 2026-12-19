@@ -2,6 +2,8 @@
 #   budget.tf   the monthly budget created by hand in Stage 0, adopted here (import)
 #   network.tf  the VPC, its four subnets, the internet gateway, route tables and two security groups
 #   ecr.tf      six ECR repositories: the five images and the Helm chart
+#   machine.tf  the machine's IAM role and instance profile (Stage 2), and what it may read in Parameter Store (Stage 3)
+#   database.tf the database's subnet group and parameter group (Stage 3); the database itself is in infra/session
 # It runs in HCP Terraform (workspace eai-aws-foundation), assuming the role eai-aws-poc-terraform through dynamic
 # credentials: nothing on the laptop or in this folder holds an AWS key.
 

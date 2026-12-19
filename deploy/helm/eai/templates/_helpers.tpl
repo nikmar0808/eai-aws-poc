@@ -77,6 +77,23 @@ helm.sh/hook-delete-policy: before-hook-creation
 {{- end -}}
 
 {{/*
+eai.pgHost: the PostgreSQL server's address, for every pod, Job and connector that connects to it (POC 6, Stage 3).
+With postgres.enabled (kind: the laptop and CI) it is the chart's own StatefulSet, reached through its Service postgres-db.
+With postgres.enabled false (AWS) the chart has no PostgreSQL and postgres.host names the server, an RDS address
+given at install (--set-string postgres.host=...); the install stops with this message if it is missing, rather than
+starting pods that would look for a database that is not there. Called with the chart's root context:
+  {{ include "eai.pgHost" $ }}    in a template file ($ is the root everywhere in a file)
+  {{ include "eai.pgHost" .ctx }} inside another helper that received the root as ctx (eai.waitFor below)
+*/}}
+{{- define "eai.pgHost" -}}
+{{- if .Values.postgres.enabled -}}
+postgres-db
+{{- else -}}
+{{- required "postgres.enabled is false: give the database's address with --set-string postgres.host=<address>" .Values.postgres.host -}}
+{{- end -}}
+{{- end -}}
+
+{{/*
 eai.waitFor: an init container that runs a check with psql in a loop until it succeeds, then lets the pod's main
 container start. Kubernetes has no depends_on; this is how a pod waits for something another object makes.
   {{- include "eai.waitFor" (dict "ctx" $ "name" "wait-for-usage-db" "check" "<sh command>" "env" (list ...)) | nindent 8 }}
@@ -88,7 +105,7 @@ The connection settings come from PG* variables (PGHOST etc.), given in "env" by
   command: ["sh", "-c", {{ printf "until %s; do echo waiting: %s; sleep 3; done" .check .name | quote }}]
   env:
     - name: PGHOST
-      value: postgres-db
+      value: {{ include "eai.pgHost" .ctx | quote }}
     - name: PGCONNECT_TIMEOUT          # each attempt gives up after 3 s instead of hanging
       value: "3"
     {{- toYaml .env | nindent 4 }}

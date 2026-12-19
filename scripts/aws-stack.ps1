@@ -5,13 +5,14 @@
 #   -Step Install  Strimzi, the monitoring stack, the Secret, then the chart from ECR (deploy/aws/stack-install.sh)
 #   -Step Health   the health check of scripts/k8s-drill.ps1 -Check, on the machine
 #   -Step Measure  memory, disk, CPU, and what the pods request (the sizing evidence)
+#   -Step Database the RDS database from inside (Stage 3): connections and their encryption, the replication slots
 #   -Step Log      the last 150 lines of the machine's /var/log/eai-stack.log (when a step's output was cut off)
 # Usage (from the repository root, after `terraform -chdir=infra/session apply`):
 #   powershell -ExecutionPolicy Bypass -File scripts\aws-stack.ps1 -Step Ready
 #   powershell -ExecutionPolicy Bypass -File scripts\aws-stack.ps1 -Step Install [-Tag <12-character tag>]
 #   ... -LogDir <folder>   also writes the output to <folder>\aws-stack-<step>.log (UTF-8)
 param(
-    [ValidateSet('Ready', 'Install', 'Health', 'Measure', 'Log')][string]$Step = 'Ready',
+    [ValidateSet('Ready', 'Install', 'Health', 'Measure', 'Database', 'Log')][string]$Step = 'Ready',
     [string]$Tag = '',        # empty: the newest chart CI published to ECR, and the images of the same build
     [string]$LogDir = ''      # empty: the console only
 )
@@ -43,7 +44,8 @@ function Invoke-Remote([string[]]$lines, [int]$timeout = 600) {
 }
 
 # Copies a laptop file to the machine in base64 pieces of 2,500 characters (one small command each), decodes it there,
-# and prints its MD5 on the machine, to compare with the laptop's.
+# and prints its MD5 on the machine, to compare with the laptop's. Run Command's output ends with an empty line, so the
+# MD5 is the last line that starts with 32 hexadecimal characters (Stage 2: "Select-Object -Last 1" printed nothing).
 function Send-File([string]$local, [string]$remote) {
     $b64 = [Convert]::ToBase64String([IO.File]::ReadAllBytes($local))
     $null = Invoke-Remote @("rm -f $remote.b64") 60
@@ -51,12 +53,15 @@ function Send-File([string]$local, [string]$remote) {
         $null = Invoke-Remote @("echo '$($b64.Substring($i, [Math]::Min(2500, $b64.Length - $i)))' >> $remote.b64") 60
     }
     Say ("  laptop: " + (Get-FileHash -Algorithm MD5 $local).Hash.ToLower() + "  $local")
-    (Invoke-Remote @("base64 -d $remote.b64 > $remote", "rm -f $remote.b64", "md5sum $remote") 60) -split "`n" | Select-Object -Last 1 | ForEach-Object { Say "  machine: $_" }
+    $md5 = (Invoke-Remote @("base64 -d $remote.b64 > $remote", "rm -f $remote.b64", "md5sum $remote") 60) -split "`n" |
+        Where-Object { $_ -match '^[0-9a-f]{32}\s' } | Select-Object -Last 1
+    if ($md5) { Say "  machine: $($md5.Trim())" } else { Say '  machine: (no MD5 returned)' }
 }
 
-# A machine-side script: TAG=<tag>, then deploy/aws/common.sh, then the step's own lines; Linux line ends.
+# A machine-side script: TAG=<tag> and DBHOST=<the database's address>, then deploy/aws/common.sh, then the step's own
+# lines; Linux line ends.
 function New-RemoteScript([string]$name, [string[]]$body) {
-    $text = (@("TAG=$script:tag") + (Get-Content (Join-Path $repo 'deploy\aws\common.sh')) + $body) -join "`n"
+    $text = (@("TAG=$script:tag", "DBHOST=$script:db") + (Get-Content (Join-Path $repo 'deploy\aws\common.sh')) + $body) -join "`n"
     $file = Join-Path $env:TEMP $name
     [IO.File]::WriteAllText($file, $text + "`n", (New-Object Text.ASCIIEncoding))
     $file
@@ -66,6 +71,14 @@ function New-RemoteScript([string]$name, [string[]]$body) {
 $script:id = (terraform -chdir="$repo\infra\session" output -raw instance_id 2>$null)
 if (-not ($script:id -match '^i-[0-9a-f]+$')) { Fail "no machine: run terraform -chdir=infra/session apply first (output: $script:id)" }
 Say "machine: $script:id"
+# Stage 3: the session's RDS database, from the same outputs. Needed by -Step Install (the chart's postgres.host) and
+# -Step Database; the other steps only show it.
+$script:db = (terraform -chdir="$repo\infra\session" output -raw db_address 2>$null)
+if (-not ($script:db -match '^eai-aws-poc-db\.[a-z0-9]+\.ap-south-1\.rds\.amazonaws\.com$')) {
+    if ($Step -in @('Install', 'Database')) { Fail "no database address: run terraform -chdir=infra/session apply first (output: $script:db)" }
+    $script:db = ''
+}
+Say "database: $(if ($script:db) { $script:db } else { '(none)' })"
 $t0 = Get-Date
 
 # ---- Which build: the newest chart in ECR, unless -Tag is given. ----
@@ -110,6 +123,10 @@ elseif ($Step -eq 'Install') {
 elseif ($Step -eq 'Health') {
     Send-File (New-RemoteScript 'eai-health.sh' @('health')) '/root/eai-health.sh'
     Invoke-Remote @('bash /root/eai-health.sh') 120 | ForEach-Object { Say $_ }
+}
+elseif ($Step -eq 'Database') {
+    Send-File (New-RemoteScript 'eai-database.sh' @('dbcheck')) '/root/eai-database.sh'
+    Invoke-Remote @('bash /root/eai-database.sh') 180 | ForEach-Object { Say $_ }
 }
 elseif ($Step -eq 'Measure') {
     Send-File (New-RemoteScript 'eai-measure.sh' @('measure')) '/root/eai-measure.sh'

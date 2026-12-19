@@ -95,6 +95,9 @@ foreach ($r in $Regions) {
     # Databases (running or stopped: storage is charged either way) and manual snapshots of them.
     Check $r 'RDS instances' 'COSTS-WHILE-IT-EXISTS' @('rds', 'describe-db-instances', '--query', 'DBInstances[].[DBInstanceIdentifier,DBInstanceClass,DBInstanceStatus]')
     Check $r 'RDS manual snapshots' 'COSTS-WHILE-IT-EXISTS' @('rds', 'describe-db-snapshots', '--snapshot-type', 'manual', '--query', 'DBSnapshots[].[DBSnapshotIdentifier,AllocatedStorage]')
+    # Automated backups RDS keeps after its database is deleted (kept unless the delete asked otherwise; charged as
+    # backup storage). The session layer deletes them with the database (delete_automated_backups); this line proves it.
+    Check $r 'RDS retained backups' 'COSTS-WHILE-IT-EXISTS' @('rds', 'describe-db-instance-automated-backups', '--query', 'DBInstanceAutomatedBackups[].[DBInstanceIdentifier,Status,AllocatedStorage]')
     # EKS clusters: USD 0.10 an hour each for the control plane alone.
     Check $r 'EKS clusters' 'COSTS-WHILE-IT-EXISTS' @('eks', 'list-clusters', '--query', 'clusters[]')
     # Container image repositories: charged per GB stored.

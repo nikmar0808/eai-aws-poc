@@ -16,12 +16,17 @@ monitoring:
   kafkaExporter:
     resources: { requests: { cpu: 25m } } # 50m in values.yaml
 
+# PostgreSQL is RDS (infra/session, POC 6 Stage 3), not a pod: the chart's StatefulSet is not made, and every pod, Job
+# and connector connects to postgres.host. The address is not written here: scripts\aws-stack.ps1 reads it from the
+# session layer's output db_address and deploy/aws/stack-install.sh gives it with --set-string postgres.host=<address>.
+postgres:
+  enabled: false
+
 # CPU REQUESTS, lowered from measurement. A request is a reservation the scheduler counts before it places a pod, not
 # a limit on use. With values.yaml's requests the stack reserved 1920m of the machine's 2000m and Prometheus could
 # not be placed ("Insufficient cpu"), while the pods USED 215m (Stage 2 pre-check, round 2). With these, the whole
-# stack with monitoring reserves 1195m and uses about 243m. Memory requests and all limits stay as in values.yaml.
-postgres:
-  resources: { requests: { cpu: 50m } }     # 100m in values.yaml
+# stack with monitoring reserved 1195m and used about 243m (Stage 2); without the in-cluster PostgreSQL (Stage 3) it
+# reserves 1145m. Memory requests and all limits stay as in values.yaml.
 keycloak:
   resources: { requests: { cpu: 100m } }    # 200m
 pythonValidator:
