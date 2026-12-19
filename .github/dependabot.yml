@@ -1,92 +1,64 @@
 # Stage 7 (ADR-012). Dependabot opens a pull request into develop when a newer version of a dependency, a base image
 # or an action exists. Each pull request runs the full CI like any other and is merged (squash) or closed by hand.
 # Dependabot reads this file from the default branch (main), so a change here takes effect after the next promotion.
-# Minor and patch updates of one folder come as one grouped pull request a week. Major versions are not proposed: a new
-# major version of a framework, a library or a base image is a decision with a work item of its own, not an update.
+# Minor and patch updates come once a MONTH, grouped ACROSS folders: one pull request for both Java services' libraries,
+# one for the three Python folders, one for each Dockerfile family (POC 6, Stage 3: weekly per-folder pull requests,
+# each needing its own full CI run, cost 15-20 minutes each). Security updates are not affected: they come at once,
+# whenever a vulnerability is published. Major versions are not proposed: a new major version of a framework, a library
+# or a base image is a decision with a work item of its own, not an update.
 # D53: three rules below come from the first run, where these updates could not pass CI.
 version: 2
 updates:
+  # Both Java services (the gateway and usage-service): one entry, so one group spans both folders.
   - package-ecosystem: maven
-    directory: /01-java-ingestion-service
+    directories: [/01-java-ingestion-service, /03-java-usage-service]
     target-branch: develop
-    schedule: { interval: weekly, day: monday }
+    schedule: { interval: monthly }
     open-pull-requests-limit: 3
     groups:
-      maven-minor-and-patch:
+      java-minor-and-patch:
         update-types: [minor, patch]
     ignore:
-      # Spring Boot 4 and springdoc 3 (Jackson 3, new package names) did not even build: an upgrade project.
+      # Spring Boot 4 and springdoc 3 (Jackson 3, new package names) did not even build in the gateway: an upgrade project.
       - dependency-name: "*"
         update-types: ["version-update:semver-major"]
-
-  # POC 4, Stage 4: usage-service. Already on Spring Boot 4, so its minor and patch updates can come as for the gateway.
-  - package-ecosystem: maven
-    directory: /03-java-usage-service
-    target-branch: develop
-    schedule: { interval: weekly, day: monday }
-    open-pull-requests-limit: 3
-    groups:
-      usage-maven-minor-and-patch:
-        update-types: [minor, patch]
-    ignore:
-      - dependency-name: "*"
-        update-types: ["version-update:semver-major"]
-      # lz4-java is pinned in pom.xml only for a CVE fix over the version kafka-clients asks for. Patches only: a minor
-      # moves further from what the Kafka client was built and tested with, and no check exercises lz4.
+      # lz4-java (usage-service) is pinned in pom.xml only for a CVE fix over the version kafka-clients asks for. Patches
+      # only: a minor moves further from what the Kafka client was built and tested with, and no check exercises lz4.
       - dependency-name: "at.yawk.lz4:lz4-java"
         update-types: ["version-update:semver-minor"]
 
+  # python-validator, notification-service and the e2e tests: one entry, so one group spans the three folders. The ignore
+  # list is the union of the three folders' lists before; a rule that one folder did not need changes nothing there.
   - package-ecosystem: pip
-    directory: /02-python-transformation-api
+    directories: [/02-python-transformation-api, /04-python-notification-service, /e2e]
     target-branch: develop
-    schedule: { interval: weekly, day: monday }
+    schedule: { interval: monthly }
     open-pull-requests-limit: 3
     groups:
-      python-service-minor-and-patch:
+      python-minor-and-patch:
         update-types: [minor, patch]
     ignore:
       - dependency-name: "*"
         update-types: ["version-update:semver-major"]
-      # The optional Azure Monitor tracing set must move as one: each azure-monitor-opentelemetry release pins an exact
-      # exporter beta, which pins an exact opentelemetry-api minor. Updated one at a time, pip cannot install them.
-      # Updated by hand, as a set, until the observability POC replaces it (README, Known limitations).
+      # python-validator's optional Azure Monitor tracing set must move as one: each azure-monitor-opentelemetry release
+      # pins an exact exporter beta, which pins an exact opentelemetry-api minor. Updated one at a time, pip cannot
+      # install them. Updated by hand, as a set, until the observability POC replaces it (README, Known limitations).
       - dependency-name: "azure-monitor-opentelemetry*"
       - dependency-name: "azure-core-tracing-opentelemetry"
+      # opentelemetry-*: the set above in python-validator; in notification-service opentelemetry-api comes in only
+      # through FastAPI, and 1.46.0 broke FastAPI 0.165.1's telemetry (get_logger() TypeError in the API tests, PR #98):
+      # held back by hand until FastAPI and OpenTelemetry move together.
       - dependency-name: "opentelemetry-*"
 
-  # POC 4, Stage 5: notification-service's libraries, with the same rule as python-validator's.
-  - package-ecosystem: pip
-    directory: /04-python-notification-service
-    target-branch: develop
-    schedule: { interval: weekly, day: monday }
-    open-pull-requests-limit: 3
-    groups:
-      notification-minor-and-patch:
-        update-types: [minor, patch]
-    ignore:
-      - dependency-name: "*"
-        update-types: ["version-update:semver-major"]
-      # opentelemetry-api comes in only through FastAPI. 1.46.0 broke FastAPI 0.165.1's telemetry (get_logger() TypeError
-      # in the API tests, PR #98); held back by hand, as in python-validator, until FastAPI and OpenTelemetry move together.
-      - dependency-name: "opentelemetry-*"
-
-  - package-ecosystem: pip
-    directory: /e2e
-    target-branch: develop
-    schedule: { interval: weekly, day: monday }
-    open-pull-requests-limit: 3
-    groups:
-      e2e-minor-and-patch:
-        update-types: [minor, patch]
-    ignore:
-      - dependency-name: "*"
-        update-types: ["version-update:semver-major"]
-
-  # FROM lines of both Dockerfiles. A major version of a base image (Java 25, for example) is a decision, not an update.
+  # FROM lines of the Java services' Dockerfiles (the gateway, usage-service). A major version of a base image (Java 25,
+  # for example) is a decision, not an update.
   - package-ecosystem: docker
-    directory: /01-java-ingestion-service
+    directories: [/01-java-ingestion-service, /03-java-usage-service]
     target-branch: develop
-    schedule: { interval: weekly, day: monday }
+    schedule: { interval: monthly }
+    groups:
+      java-images:
+        update-types: [minor, patch]
     ignore:
       - dependency-name: "*"
         update-types: ["version-update:semver-major"]
@@ -94,10 +66,14 @@ updates:
       # reads as a Maven change and passes the rule above. The build stage is not in the shipped image: updated by hand.
       - dependency-name: "maven"
 
+  # FROM lines of the Python services' Dockerfiles (python-validator, notification-service).
   - package-ecosystem: docker
-    directory: /02-python-transformation-api
+    directories: [/02-python-transformation-api, /04-python-notification-service]
     target-branch: develop
-    schedule: { interval: weekly, day: monday }
+    schedule: { interval: monthly }
+    groups:
+      python-images:
+        update-types: [minor, patch]
     ignore:
       - dependency-name: "*"
         update-types: ["version-update:semver-major"]
@@ -105,26 +81,6 @@ updates:
       # update. CI's python-build-test and e2e jobs install Python 3.14: the image and the tests would no longer match.
       # A Python upgrade is a work item of its own (as for the maven image above). Security fixes still arrive through
       # the publisher's rebuilds of 3.14-slim and apt-get upgrade in the Dockerfile (ADR-012).
-      - dependency-name: "python"
-  
-  # POC 4, Stage 4: usage-service's Dockerfile, with the same two rules as the gateway's.
-  - package-ecosystem: docker
-    directory: /03-java-usage-service
-    target-branch: develop
-    schedule: { interval: weekly, day: monday }
-    ignore:
-      - dependency-name: "*"
-        update-types: ["version-update:semver-major"]
-      - dependency-name: "maven"
-
-  # POC 4, Stage 5: notification-service's Dockerfile, with the same two rules as python-validator's.
-  - package-ecosystem: docker
-    directory: /04-python-notification-service
-    target-branch: develop
-    schedule: { interval: weekly, day: monday }
-    ignore:
-      - dependency-name: "*"
-        update-types: ["version-update:semver-major"]
       - dependency-name: "python"
 
   # POC 5, Stage 8: the Kafka Connect image's two FROM lines (deploy/kafka-connect/Dockerfile).
@@ -135,7 +91,7 @@ updates:
   - package-ecosystem: docker
     directory: /deploy/kafka-connect
     target-branch: develop
-    schedule: { interval: weekly, day: monday }
+    schedule: { interval: monthly }
     ignore:
       - dependency-name: "*strimzi/kafka*"
       - dependency-name: "*debezium/connect*"
@@ -145,7 +101,7 @@ updates:
   - package-ecosystem: github-actions
     directory: /
     target-branch: develop
-    schedule: { interval: weekly, day: monday }
+    schedule: { interval: monthly }
     groups:
       actions:
         patterns: ["*"]
@@ -154,7 +110,7 @@ updates:
   - package-ecosystem: pip
     directory: /scripts
     target-branch: develop
-    schedule: { interval: weekly, day: monday }
+    schedule: { interval: monthly }
     groups:
       contract-tools:
         update-types: [minor, patch]

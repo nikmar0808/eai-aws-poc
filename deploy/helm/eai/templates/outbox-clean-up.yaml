@@ -40,7 +40,7 @@ spec:
               image: {{ .Values.publicImages.postgres }}
               env:
                 - name: PGHOST
-                  value: postgres-db
+                  value: {{ include "eai.pgHost" $ | quote }}
                 - name: PGUSER
                   value: smart_meter_admin
                 - name: PGPASSWORD

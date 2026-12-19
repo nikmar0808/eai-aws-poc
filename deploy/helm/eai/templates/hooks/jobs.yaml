@@ -42,7 +42,7 @@ spec:
           image: {{ .Values.publicImages.postgres }}
           env:
             - name: PGHOST
-              value: postgres-db
+              value: {{ include "eai.pgHost" $ | quote }}
             - name: PGUSER
               value: smart_meter_admin
             - name: PGDATABASE
@@ -89,7 +89,7 @@ spec:
           image: {{ .Values.publicImages.postgres }}
           env:
             - name: PGHOST
-              value: postgres-db
+              value: {{ include "eai.pgHost" $ | quote }}
             - name: PGUSER
               value: smart_meter_admin
             - name: PGDATABASE
@@ -142,7 +142,7 @@ spec:
               valueFrom:
                 secretKeyRef: { name: {{ .Values.secretName }}, key: POSTGRES_PASSWORD }
             - name: DATABASE_URL
-              value: postgresql+psycopg://smart_meter_admin:$(POSTGRES_PASSWORD)@postgres-db:5432/smart_meter_warehouse
+              value: postgresql+psycopg://smart_meter_admin:$(POSTGRES_PASSWORD)@{{ include "eai.pgHost" $ }}:5432/smart_meter_warehouse
           resources:
             requests: { memory: 128Mi, cpu: 100m }
             limits: { memory: 256Mi }
@@ -170,7 +170,7 @@ spec:
           command: ["alembic", "upgrade", "head"]
           env:
             - name: NOTIFICATION_DB_HOST
-              value: postgres-db
+              value: {{ include "eai.pgHost" $ | quote }}
             - name: NOTIFICATION_DB_USER
               value: notification_app
             - name: NOTIFICATION_DB_PASSWORD
@@ -201,7 +201,7 @@ spec:
           image: {{ .Values.publicImages.postgres }}
           env:
             - name: PGHOST
-              value: postgres-db
+              value: {{ include "eai.pgHost" $ | quote }}
             - name: PGUSER
               value: smart_meter_admin
             - name: PGDATABASE
@@ -293,7 +293,7 @@ spec:
           image: {{ .Values.publicImages.postgres }}
           env:
             - name: PGHOST
-              value: postgres-db
+              value: {{ include "eai.pgHost" $ | quote }}
             - name: PGUSER
               value: smart_meter_admin
             - name: PGDATABASE

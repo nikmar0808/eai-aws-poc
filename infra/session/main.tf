@@ -1,4 +1,4 @@
-# infra/session: what exists only while the learner works (Stage 2: the machine; Stage 3 adds the database, Stage 5 the
+# infra/session: what exists only while the learner works (Stage 2: the machine; Stage 3: the database; Stage 5 adds the
 # front door). `terraform apply` starts a session, `terraform destroy` ends it; between sessions nothing here costs
 # money. It runs in HCP Terraform (workspace eai-aws-session, CLI-driven: started from the laptop, executed on HCP's
 # machines with the role eai-aws-poc-terraform, so no AWS key is involved).
@@ -7,6 +7,9 @@
 #   VPC eai-aws-poc, subnet eai-aws-poc-public-b       -->   the machine: EC2 m7i-flex.large, k3s by cloud-init
 #   security group eai-aws-poc-machine (no inbound)    -->     (machine-init.sh), Systems Manager only
 #   instance profile eai-aws-poc-machine (Stage 2A)    -->
+#   subnet group eai-aws-poc-database, parameter group -->   the database: RDS PostgreSQL 16.16, db.t4g.micro, ap-south-1b
+#   eai-aws-poc-postgres16, security group                   (Stage 3), its master password, kept in Parameter Store
+#   eai-aws-poc-database (5432 from the machine only)        for the machine to read
 
 terraform {
   required_version = ">= 1.15.0"
@@ -19,7 +22,8 @@ terraform {
   }
 
   required_providers {
-    aws = { source = "hashicorp/aws", version = "~> 6.75" } # .terraform.lock.hcl: the foundation's 6.75.0
+    aws    = { source = "hashicorp/aws", version = "~> 6.75" }   # .terraform.lock.hcl: the foundation's 6.75.0
+    random = { source = "hashicorp/random", version = "~> 3.7" } # Stage 3: the database password (recorded by init)
   }
 }
 
@@ -100,6 +104,73 @@ resource "aws_instance" "machine" {
   volume_tags = merge(local.tags, { Name = "eai-aws-poc-machine" })
 }
 
+# ---- The database (Stage 3) -------------------------------------------------------------------------------------------
+# Its two fixed pieces are in the foundation (infra/foundation/database.tf), found here by name: the data source fails
+# the plan at once, with a clear message, if the foundation has not been applied.
+data "aws_db_subnet_group" "database" {
+  name = "eai-aws-poc-database"
+}
+
+data "aws_security_group" "database" {
+  vpc_id = data.aws_vpc.main.id
+  name   = "eai-aws-poc-database" # 5432 in, from the machine's security group only (foundation, network.tf)
+}
+
+# The master password: 32 letters and digits, new for every session's database. Letters and digits only, because RDS
+# refuses / @ " and spaces, and the password also sits inside a connection URL (DATABASE_URL), where other characters
+# would need escaping. It is kept in this workspace's state, which HCP Terraform stores encrypted (a production
+# alternative keeps it out of the state altogether: A8).
+resource "random_password" "db_master" {
+  length  = 32
+  special = false
+}
+
+# The same password in Parameter Store, encrypted (SecureString, AWS's own key aws/ssm), where the machine's role may
+# read it (foundation, machine.tf: /eai-aws-poc/session/* only). deploy/aws/stack-install.sh puts it into the Secret
+# eai-secrets as POSTGRES_PASSWORD. Removed with the session.
+resource "aws_ssm_parameter" "db_master_password" {
+  name        = "/eai-aws-poc/session/db-master-password"
+  description = "Master password of the session's RDS database (user smart_meter_admin)"
+  type        = "SecureString"
+  value       = random_password.db_master.result
+  tags        = local.tags
+}
+
+# The database. Every setting below was tried on this account in the Stage 3 pre-check (rounds 1 and 2): creation
+# about 9 minutes, removal about 2.
+resource "aws_db_instance" "db" {
+  identifier     = "eai-aws-poc-db"
+  engine         = "postgres"
+  engine_version = "16.16"        # exact, so AWS cannot pick another minor version; standard support to February 2029
+  instance_class = "db.t4g.micro" # 2 burstable vCPUs (Graviton), 1 GiB; USD 0.021 an hour (pre-check, round 0)
+
+  availability_zone      = "ap-south-1b" # the machine's zone: their traffic never crosses zones
+  db_subnet_group_name   = data.aws_db_subnet_group.database.name
+  vpc_security_group_ids = [data.aws_security_group.database.id]
+  publicly_accessible    = false                    # no public address: reachable only inside the VPC
+  parameter_group_name   = "eai-aws-poc-postgres16" # foundation, database.tf: logical replication, 2 GB slot cap
+
+  allocated_storage = 20 # GB, gp3's minimum; USD 0.131 per GB-month while the database exists
+  storage_type      = "gp3"
+  storage_encrypted = true # with AWS's own key aws/rds
+
+  db_name  = "smart_meter_warehouse" # created with the database, as the container's POSTGRES_DB did on kind
+  username = "smart_meter_admin"     # the master user, with the name the chart's Jobs use; NOT a superuser on RDS
+  password = random_password.db_master.result
+
+  backup_retention_period    = 1     # one day: the least that keeps point-in-time restore available
+  delete_automated_backups   = true  # nothing kept after destroy (a kept backup would be charged)
+  skip_final_snapshot        = true  # a session's data is throw-away: no snapshot at destroy
+  deletion_protection        = false # the session's destroy must be able to remove it
+  auto_minor_version_upgrade = false # stay on 16.16 for the whole POC
+  apply_immediately          = true  # a change applies now, not in the next maintenance window
+
+  performance_insights_enabled = false # not needed here; would add its own charges after the free period
+  monitoring_interval          = 0     # no Enhanced Monitoring (it needs another role, and writes to CloudWatch Logs)
+
+  tags = merge(local.tags, { Name = "eai-aws-poc-db" })
+}
+
 output "instance_id" {
   description = "The machine's ID: scripts\\aws-stack.ps1 and Session Manager address it by this."
   value       = aws_instance.machine.id
@@ -108,4 +179,9 @@ output "instance_id" {
 output "image" {
   description = "Which Amazon Linux 2023 image this session started from."
   value       = aws_instance.machine.ami
+}
+
+output "db_address" {
+  description = "The database's address: scripts\\aws-stack.ps1 passes it to the chart as postgres.host."
+  value       = aws_db_instance.db.address
 }

@@ -487,6 +487,29 @@ jobs:
           # check: valid PromQL and a valid rules file. test: each alert fires, and stays quiet, when the tests say.
           docker run --rm --entrypoint promtool -v "$RUNNER_TEMP/rules:/r:ro" -w /r "$PROMETHEUS_IMAGE" check rules rules.yaml
           docker run --rm --entrypoint promtool -v "$RUNNER_TEMP/rules:/r:ro" -w /r "$PROMETHEUS_IMAGE" test rules eai-alerts.test.yaml
+      # POC 6, Stage 3: on AWS the chart runs without its own PostgreSQL (values-aws.yaml: postgres.enabled false) and
+      # every pod, Job and connector connects to postgres.host, the RDS address given at install. Rendered here with a
+      # made-up address: no StatefulSet may be left (the chart's only one is PostgreSQL's), no connection setting may
+      # still name postgres-db, the made-up address must appear, and without an address the render must refuse.
+      # (The text postgres-db may still appear in a ConfigMap: a comment inside outbox-clean-up.sql names Compose's.)
+      - name: Render with values-aws.yaml (PostgreSQL off, an external database)
+        run: |
+          helm template eai deploy/helm/eai -n eai -f deploy/helm/eai/values-aws.yaml --set image.tag=render \
+            --set-string postgres.host=db.example.internal \
+            --api-versions monitoring.coreos.com/v1/PodMonitor --api-versions monitoring.coreos.com/v1/PrometheusRule \
+            > "$RUNNER_TEMP/rendered-aws.yaml"
+          grep '^kind: ' "$RUNNER_TEMP/rendered-aws.yaml" | sort | uniq -c
+          rc=0
+          n=$(grep -c '^kind: StatefulSet' "$RUNNER_TEMP/rendered-aws.yaml" || true)
+          echo "StatefulSets: $n (expected 0)"; [ "$n" -eq 0 ] || rc=1
+          if grep -nE '(value: "?postgres-db"?([[:space:]]|$)|@postgres-db:|hostname: postgres-db)' "$RUNNER_TEMP/rendered-aws.yaml"; then
+            echo "::error::a connection setting still names postgres-db"; rc=1; fi
+          n=$(grep -c 'db.example.internal' "$RUNNER_TEMP/rendered-aws.yaml" || true)
+          echo "lines naming the external database: $n (expected more than 0)"; [ "$n" -gt 0 ] || rc=1
+          if helm template eai deploy/helm/eai -f deploy/helm/eai/values-aws.yaml --set image.tag=render > /dev/null 2>"$RUNNER_TEMP/refused.txt"; then
+            echo "::error::rendered without postgres.host"; rc=1
+          else echo "without postgres.host: refused, as it should be:"; cat "$RUNNER_TEMP/refused.txt"; fi
+          exit $rc
       # Helm reads only files inside the chart folder, so the chart holds copies of ten repository files (Stage 4).
       # scripts\k8s-helm.ps1 compares them on the laptop before every deploy; this step makes the same comparison a gate.
       - name: The chart's copies of repository files match the originals

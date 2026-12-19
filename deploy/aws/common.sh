@@ -1,5 +1,6 @@
 # Shared by every step scripts\aws-stack.ps1 runs ON THE MACHINE (through Systems Manager Run Command, as root).
-# scripts\aws-stack.ps1 puts one line before this file: TAG=<the 12-character image tag> (the build to install).
+# scripts\aws-stack.ps1 puts two lines before this file: TAG=<the 12-character image tag> (the build to install) and
+# DBHOST=<the RDS database's address> (the session layer's output db_address; Stage 3).
 # Prints to the Run Command output and appends everything to /var/log/eai-stack.log on the machine.
 export KUBECONFIG=/etc/rancher/k3s/k3s.yaml          # k3s's own kubeconfig (root only)
 export PATH=$PATH:/usr/local/bin                     # k3s's kubectl and Helm live here
@@ -29,6 +30,46 @@ health() {
   $k wait kafkaconnector --all --for=condition=Ready --timeout=5s >/dev/null 2>&1 || { echo "NOT OK  a connector is not Ready"; ok=1; }
   [ $ok = 0 ] && echo "OK  everything in namespace eai is healthy"
   return $ok
+}
+
+# The database, seen from inside (Stage 3), read only: who is connected and whether each connection is encrypted, and
+# the two replication slots: whether Debezium reads them (active), how far behind the server's position each confirmed
+# reader is (behind_flush), how much change log each holds back (retained; the 2 GB cap invalidates it beyond that) and
+# how much more it may hold (safe_left). Runs psql in a short-lived pod with the image the chart's Jobs use (already on
+# the machine) and the master password from the Secret, so nothing has to be installed on the machine.
+dbcheck() {
+  kubectl -n eai delete pod db-check --ignore-not-found --wait=true >/dev/null
+  kubectl -n eai apply -f - <<YAML
+apiVersion: v1
+kind: Pod
+metadata:
+  name: db-check
+spec:
+  restartPolicy: Never
+  containers:
+    - name: psql
+      image: postgres:16-alpine
+      env:
+        - { name: PGHOST, value: "$DBHOST" }
+        - { name: PGUSER, value: smart_meter_admin }
+        - { name: PGDATABASE, value: smart_meter_warehouse }
+        - { name: PGPASSWORD, valueFrom: { secretKeyRef: { name: eai-secrets, key: POSTGRES_PASSWORD } } }
+      args:
+        - psql
+        - -X
+        - -c
+        - "SELECT version();"
+        - -c
+        - "SELECT a.usename, a.datname, count(*) AS conns, bool_and(s.ssl) AS all_tls, min(s.version) AS tls FROM pg_stat_activity a JOIN pg_stat_ssl s USING (pid) WHERE a.usename IS NOT NULL GROUP BY 1, 2 ORDER BY 1, 2;"
+        - -c
+        - "SELECT slot_name, database, active, pg_size_pretty(pg_wal_lsn_diff(pg_current_wal_lsn(), confirmed_flush_lsn)) AS behind_flush, pg_size_pretty(pg_wal_lsn_diff(pg_current_wal_lsn(), restart_lsn)) AS retained, pg_size_pretty(safe_wal_size) AS safe_left, now()::time(0) AS at FROM pg_replication_slots ORDER BY 1;"
+      resources:
+        requests: { memory: 16Mi, cpu: 10m }
+        limits: { memory: 64Mi }
+YAML
+  kubectl -n eai wait pod/db-check --for=jsonpath='{.status.phase}'=Succeeded --timeout=120s >/dev/null || echo "NOT OK  the check pod did not finish: $(kubectl -n eai get pod db-check -o jsonpath='{.status.phase}')"
+  kubectl -n eai logs db-check
+  kubectl -n eai delete pod db-check --wait=false >/dev/null
 }
 
 # What the machine uses now (the sizing evidence): memory and disk, the node and the 25 largest pods, and what the

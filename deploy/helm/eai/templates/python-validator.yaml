@@ -69,7 +69,7 @@ spec:
               valueFrom:
                 secretKeyRef: { name: {{ .Values.secretName }}, key: POSTGRES_PASSWORD }
             - name: DATABASE_URL
-              value: postgresql+psycopg://smart_meter_admin:$(POSTGRES_PASSWORD)@postgres-db:5432/smart_meter_warehouse
+              value: postgresql+psycopg://smart_meter_admin:$(POSTGRES_PASSWORD)@{{ include "eai.pgHost" $ }}:5432/smart_meter_warehouse
             - name: TZ
               valueFrom:
                 configMapKeyRef: { name: eai-config, key: TZ }

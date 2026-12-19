@@ -9,6 +9,8 @@
 #
 #   EC2 machine (session layer) --instance profile--> role eai-aws-poc-machine --> SSM: register, shell, run command
 #                                                                              --> ECR: pull images and the chart
+#                                                                              --> Parameter Store: read the session's
+#                                                                                  database password (Stage 3)
 #   pods on the machine (ECR credential helper, later the secrets operator) reach the same role through the machine's
 #   metadata service (hop limit 2, set on the machine).
 
@@ -67,6 +69,27 @@ resource "aws_iam_role_policy" "machine_ecr_pull" {
   name   = "eai-aws-poc-machine-ecr-pull"
   role   = aws_iam_role.machine.id
   policy = data.aws_iam_policy_document.machine_ecr_pull.json
+}
+
+# Stage 3: the session's database password. The session layer generates it and stores it in Parameter Store as a
+# SecureString under /eai-aws-poc/session/; deploy/aws/stack-install.sh reads it on the machine, with this role, to put
+# it into the Secret eai-secrets. Read only, and only under that path. Decryption needs no KMS grant here: a SecureString
+# encrypted with AWS's own key aws/ssm is decrypted by Parameter Store on the caller's behalf (proven in the Stage 3
+# pre-check, rounds 1 and 2, with this same single permission). Stage 4 widens this to the operator's parameters.
+data "aws_caller_identity" "current" {}
+
+data "aws_iam_policy_document" "machine_parameters" {
+  statement {
+    sid       = "ReadSessionParameters"
+    actions   = ["ssm:GetParameter"]
+    resources = ["arn:aws:ssm:ap-south-1:${data.aws_caller_identity.current.account_id}:parameter/eai-aws-poc/session/*"]
+  }
+}
+
+resource "aws_iam_role_policy" "machine_parameters" {
+  name   = "eai-aws-poc-machine-parameters"
+  role   = aws_iam_role.machine.id
+  policy = data.aws_iam_policy_document.machine_parameters.json
 }
 
 # How a role is attached to a machine. The session layer names this profile when it starts the machine. Its path is
