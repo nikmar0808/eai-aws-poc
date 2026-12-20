@@ -2,17 +2,20 @@
 # password. Each step sends shell commands to the machine, waits for them, and prints what they printed.
 #   -Step Ready    waits until the machine is usable: its Systems Manager agent Online, cloud-init finished, k3s's own
 #                  workloads rolled out, Traefik's install Job succeeded (it fails once or twice at start, then succeeds)
-#   -Step Install  Strimzi, the monitoring stack, the Secret, then the chart from ECR (deploy/aws/stack-install.sh)
+#   -Step Install  Strimzi, the monitoring stack, the External Secrets Operator and the Secret it makes from Parameter
+#                  Store (Stage 4), then the chart from ECR (deploy/aws/stack-install.sh)
 #   -Step Health   the health check of scripts/k8s-drill.ps1 -Check, on the machine
 #   -Step Measure  memory, disk, CPU, and what the pods request (the sizing evidence)
 #   -Step Database the RDS database from inside (Stage 3): connections and their encryption, the replication slots
+#   -Step Secrets  the Secret eai-secrets as the External Secrets Operator keeps it (Stage 4): each key's length and
+#                  whether it equals its parameter, never a value
 #   -Step Log      the last 150 lines of the machine's /var/log/eai-stack.log (when a step's output was cut off)
 # Usage (from the repository root, after `terraform -chdir=infra/session apply`):
 #   powershell -ExecutionPolicy Bypass -File scripts\aws-stack.ps1 -Step Ready
 #   powershell -ExecutionPolicy Bypass -File scripts\aws-stack.ps1 -Step Install [-Tag <12-character tag>]
 #   ... -LogDir <folder>   also writes the output to <folder>\aws-stack-<step>.log (UTF-8)
 param(
-    [ValidateSet('Ready', 'Install', 'Health', 'Measure', 'Database', 'Log')][string]$Step = 'Ready',
+    [ValidateSet('Ready', 'Install', 'Health', 'Measure', 'Database', 'Secrets', 'Log')][string]$Step = 'Ready',
     [string]$Tag = '',        # empty: the newest chart CI published to ECR, and the images of the same build
     [string]$LogDir = ''      # empty: the console only
 )
@@ -127,6 +130,10 @@ elseif ($Step -eq 'Health') {
 elseif ($Step -eq 'Database') {
     Send-File (New-RemoteScript 'eai-database.sh' @('dbcheck')) '/root/eai-database.sh'
     Invoke-Remote @('bash /root/eai-database.sh') 180 | ForEach-Object { Say $_ }
+}
+elseif ($Step -eq 'Secrets') {
+    Send-File (New-RemoteScript 'eai-secretcheck.sh' @('secretcheck')) '/root/eai-secretcheck.sh'
+    Invoke-Remote @('bash /root/eai-secretcheck.sh') 180 | ForEach-Object { Say $_ }
 }
 elseif ($Step -eq 'Measure') {
     Send-File (New-RemoteScript 'eai-measure.sh' @('measure')) '/root/eai-measure.sh'

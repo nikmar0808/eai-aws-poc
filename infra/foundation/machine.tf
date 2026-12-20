@@ -10,8 +10,9 @@
 #   EC2 machine (session layer) --instance profile--> role eai-aws-poc-machine --> SSM: register, shell, run command
 #                                                                              --> ECR: pull images and the chart
 #                                                                              --> Parameter Store: read the session's
-#                                                                                  database password (Stage 3)
-#   pods on the machine (ECR credential helper, later the secrets operator) reach the same role through the machine's
+#                                                                                  passwords (Stage 3: the database's;
+#                                                                                  Stage 4: all seven)
+#   pods on the machine (ECR credential helper, the External Secrets Operator) reach the same role through the machine's
 #   metadata service (hop limit 2, set on the machine).
 
 # Who may take the role: only the EC2 service, on behalf of a machine the role is attached to.
@@ -71,11 +72,13 @@ resource "aws_iam_role_policy" "machine_ecr_pull" {
   policy = data.aws_iam_policy_document.machine_ecr_pull.json
 }
 
-# Stage 3: the session's database password. The session layer generates it and stores it in Parameter Store as a
-# SecureString under /eai-aws-poc/session/; deploy/aws/stack-install.sh reads it on the machine, with this role, to put
-# it into the Secret eai-secrets. Read only, and only under that path. Decryption needs no KMS grant here: a SecureString
-# encrypted with AWS's own key aws/ssm is decrypted by Parameter Store on the caller's behalf (proven in the Stage 3
-# pre-check, rounds 1 and 2, with this same single permission). Stage 4 widens this to the operator's parameters.
+# The session's passwords. The session layer makes them and stores them in Parameter Store as SecureStrings under
+# /eai-aws-poc/session/ (Stage 3: the database's master password; Stage 4: all seven of the Secret eai-secrets). On the
+# machine, the External Secrets Operator reads them with this role and copies them into eai-secrets (Stage 3's install
+# script read the one password itself). Read only, and only under that path. Decryption needs no KMS grant here: a
+# SecureString encrypted with AWS's own key aws/ssm is decrypted by Parameter Store on the caller's behalf (Stage 3
+# pre-check, rounds 1 and 2). The operator needs nothing more: in the Stage 4 pre-check (round 1) CloudTrail recorded
+# only GetParameter calls from this role, all allowed.
 data "aws_caller_identity" "current" {}
 
 data "aws_iam_policy_document" "machine_parameters" {

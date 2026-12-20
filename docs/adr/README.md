@@ -20,6 +20,7 @@
 | [021](ADR-021-configuration-secrets-and-entry.md) | On Kubernetes, settings come from one ConfigMap, passwords from one Secret made from .env outside the chart, and the laptop reaches the services by port-forward | Accepted |
 | [022](ADR-022-poc6-separate-repository.md) | POC 6 (the backend on AWS) is carried out in a separate repository, created from eai-backend-poc | Accepted |
 | [023](ADR-023-aws-access-terraform-and-publishing.md) | AWS is reached without stored keys; Terraform runs in HCP Terraform; CI publishes images and the chart to ECR | Accepted |
+| [024](ADR-024-secrets-on-aws.md) | On AWS, the passwords live in Parameter Store, made by Terraform without entering its state, and reach the cluster through the External Secrets Operator with the machine's role | Accepted |
 
 Numbers 007, 013 and 014 are in [`db-lab`](https://github.com/nikmar0808/db-lab/tree/main/docs/adr) (where audit data lives; the lab's repository and branching; local MongoDB and Atlas). Numbers 008 and 009 belong to
 `eai-azure-poc` (edge layer, Azure delivery pipeline) and are not copied here.
