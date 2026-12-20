@@ -8,8 +8,14 @@
 #   security group eai-aws-poc-machine (no inbound)    -->     (machine-init.sh), Systems Manager only
 #   instance profile eai-aws-poc-machine (Stage 2A)    -->
 #   subnet group eai-aws-poc-database, parameter group -->   the database: RDS PostgreSQL 16.16, db.t4g.micro, ap-south-1b
-#   eai-aws-poc-postgres16, security group                   (Stage 3), its master password, kept in Parameter Store
-#   eai-aws-poc-database (5432 from the machine only)        for the machine to read
+#   eai-aws-poc-postgres16, security group                   (Stage 3)
+#   eai-aws-poc-database (5432 from the machine only)        the seven passwords of the Secret eai-secrets (Stage 4),
+#                                                            in Parameter Store under /eai-aws-poc/session/
+#
+# Stage 4: no password is in this workspace's plan or state. Each is made by an ephemeral random_password (a value that
+# exists only while a run lasts) and given to AWS through write-only arguments (value_wo, password_wo), which Terraform
+# passes to the provider and never stores. Proven in the Stage 4 pre-check, round 2: the state holds none of the seven
+# values, and the database accepts the one in its parameter.
 
 terraform {
   required_version = ">= 1.15.0"
@@ -23,7 +29,7 @@ terraform {
 
   required_providers {
     aws    = { source = "hashicorp/aws", version = "~> 6.75" }   # .terraform.lock.hcl: the foundation's 6.75.0
-    random = { source = "hashicorp/random", version = "~> 3.7" } # Stage 3: the database password (recorded by init)
+    random = { source = "hashicorp/random", version = "~> 3.7" } # the passwords (Stage 3; ephemeral since Stage 4)
   }
 }
 
@@ -35,6 +41,19 @@ provider "aws" {
 
 locals {
   tags = { Project = "eai-aws-poc", ManagedBy = "terraform", Layer = "session" }
+
+  # Stage 4: the seven passwords of the Secret eai-secrets, by their names in Parameter Store under
+  # /eai-aws-poc/session/ (each with its description). Which key of the Secret each becomes is set by the
+  # ExternalSecret in deploy/aws/stack-install.sh.
+  secrets = {
+    "db-master-password"       = "POSTGRES_PASSWORD: master password of the session's RDS database (user smart_meter_admin)"
+    "api-security-token"       = "API_SECURITY_TOKEN: the token java-gateway sends to python-validator"
+    "keycloak-admin-password"  = "KEYCLOAK_ADMIN_PASSWORD: Keycloak's bootstrap administrator"
+    "keycloak-client-secret"   = "KEYCLOAK_CLIENT_SECRET: shared by the realm's three clients"
+    "debezium-db-password"     = "DEBEZIUM_DB_PASSWORD: database user debezium"
+    "usage-db-password"        = "USAGE_DB_PASSWORD: database user usage_app"
+    "notification-db-password" = "NOTIFICATION_DB_PASSWORD: database user notification_app"
+  }
 }
 
 # ---- The foundation, found by name and tag (the session layer never reads the foundation's state) --------------------
@@ -116,24 +135,31 @@ data "aws_security_group" "database" {
   name   = "eai-aws-poc-database" # 5432 in, from the machine's security group only (foundation, network.tf)
 }
 
-# The master password: 32 letters and digits, new for every session's database. Letters and digits only, because RDS
-# refuses / @ " and spaces, and the password also sits inside a connection URL (DATABASE_URL), where other characters
-# would need escaping. It is kept in this workspace's state, which HCP Terraform stores encrypted (a production
-# alternative keeps it out of the state altogether: A8).
-resource "random_password" "db_master" {
-  length  = 32
-  special = false
+# ---- The passwords (Stage 4) ------------------------------------------------------------------------------------------
+# One ephemeral random_password per secret: 32 letters and digits (RDS refuses / @ " and spaces, and the passwords also
+# sit inside connection URLs, where other characters would need escaping). An ephemeral resource is opened in every
+# plan and apply and forgotten when the run ends, so each run sees NEW values. That changes nothing in a running
+# session: a write-only argument is sent only when its resource is created or its *_wo_version changes (pre-check
+# round 2: a second plan of the running session showed No changes).
+ephemeral "random_password" "secret" {
+  for_each = local.secrets
+  length   = 32
+  special  = false
 }
 
-# The same password in Parameter Store, encrypted (SecureString, AWS's own key aws/ssm), where the machine's role may
-# read it (foundation, machine.tf: /eai-aws-poc/session/* only). deploy/aws/stack-install.sh puts it into the Secret
-# eai-secrets as POSTGRES_PASSWORD. Removed with the session.
-resource "aws_ssm_parameter" "db_master_password" {
-  name        = "/eai-aws-poc/session/db-master-password"
-  description = "Master password of the session's RDS database (user smart_meter_admin)"
-  type        = "SecureString"
-  value       = random_password.db_master.result
-  tags        = local.tags
+# Each password in Parameter Store, encrypted (SecureString, AWS's own key aws/ssm), where the machine's role may read
+# it (foundation, machine.tf: ssm:GetParameter on /eai-aws-poc/session/* only). The External Secrets Operator, with that
+# role, copies the seven into the Secret eai-secrets (deploy/aws/stack-install.sh). value_wo: written at creation,
+# never stored in the state. To change one from Terraform: raise its value_wo_version and apply (A6). Removed with the
+# session.
+resource "aws_ssm_parameter" "secret" {
+  for_each         = local.secrets
+  name             = "/eai-aws-poc/session/${each.key}"
+  description      = each.value
+  type             = "SecureString"
+  value_wo         = ephemeral.random_password.secret[each.key].result
+  value_wo_version = 1
+  tags             = local.tags
 }
 
 # The database. Every setting below was tried on this account in the Stage 3 pre-check (rounds 1 and 2): creation
@@ -156,7 +182,9 @@ resource "aws_db_instance" "db" {
 
   db_name  = "smart_meter_warehouse" # created with the database, as the container's POSTGRES_DB did on kind
   username = "smart_meter_admin"     # the master user, with the name the chart's Jobs use; NOT a superuser on RDS
-  password = random_password.db_master.result
+  # The same value as the parameter db-master-password: both take it from the same ephemeral value in the same apply.
+  password_wo         = ephemeral.random_password.secret["db-master-password"].result
+  password_wo_version = 1
 
   backup_retention_period    = 1     # one day: the least that keeps point-in-time restore available
   delete_automated_backups   = true  # nothing kept after destroy (a kept backup would be charged)
