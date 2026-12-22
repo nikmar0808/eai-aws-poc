@@ -10,9 +10,9 @@ psycopg-binary==3.3.10
 # image is the same on every build.
 opentelemetry-api==1.45.2
 # The read endpoint and /health.
-fastapi==0.168.0
-starlette==1.10.0
-uvicorn==0.56.0
+fastapi==0.168.3
+starlette==1.11.1
+uvicorn==0.58.0
 h11==0.16.0
 click==8.5.1
 anyio==4.16.0
