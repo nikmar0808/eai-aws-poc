@@ -3,7 +3,7 @@
 # two values files scripts\aws-stack.ps1 copied first: /root/values-aws.yaml and /root/kube-prometheus-stack.yaml.
 # Order matters on a 2-vCPU machine: the operators (small, with their CPU requests already lowered) first, the chart
 # last, so every hook Job finds room. An upgrade from larger requests could NOT shrink itself (pre-check, phase C).
-step "INSTALL START (tag $TAG, database $DBHOST)"
+step "INSTALL START (tag $TAG, database $DBHOST, public address $API)"
 
 step "ECR sign-in for Helm, with the machine's role"
 aws ecr get-login-password --region ap-south-1 | helm registry login --username AWS --password-stdin $REG || { step "FAILED registry login"; exit 1; }
@@ -84,12 +84,15 @@ kubectl -n eai wait externalsecret/eai-secrets --for=condition=Ready --timeout=1
 step "Secret eai-secrets synced: $(kubectl -n eai get secret eai-secrets -o go-template='{{len .data}}') keys"
 
 # The chart, straight from ECR, as CI published it, with the database's address (postgres.enabled is false in
-# values-aws.yaml, so the chart makes no PostgreSQL of its own). No --wait at a first install (as scripts/k8s-helm.ps1):
-# the hook Jobs must run before the services can become ready. The waits follow, as in CI's k8s-kind job.
+# values-aws.yaml, so the chart makes no PostgreSQL of its own) and the public address (Stage 5): Keycloak publishes it
+# as its name, so every token's issuer is <address>/realms/eai, which the gateway demands. No --wait at a first install
+# (as scripts/k8s-helm.ps1): the hook Jobs must run before the services can become ready. The waits follow, as in CI's
+# k8s-kind job. The deploy job (deploy/aws/deploy.sh) keeps these three settings when it upgrades.
 step "helm install eai from oci://$REG/eai-aws-poc/charts/eai --version $CHART_VERSION"
 md5sum /root/values-aws.yaml
 helm upgrade --install eai oci://$REG/eai-aws-poc/charts/eai --version $CHART_VERSION -n eai -f /root/values-aws.yaml \
-  --set-string image.tag=$TAG --set-string postgres.host=$DBHOST --timeout 15m || { step "FAILED helm install"; kubectl -n eai get pods,jobs; exit 1; }
+  --set-string image.tag=$TAG --set-string postgres.host=$DBHOST \
+  --set-string config.kcHostname=$API --set-string config.jwtIssuer=$API/realms/eai --timeout 15m || { step "FAILED helm install"; kubectl -n eai get pods,jobs; exit 1; }
 step "helm returned"
 k="kubectl -n eai"
 for d in keycloak python-validator java-gateway schema-registry usage-service notification-service; do
@@ -100,6 +103,11 @@ $k wait kafkaconnector --all --for=condition=Ready --timeout=300s; step "connect
 kubectl -n monitoring rollout status statefulset/prometheus-monitoring-kube-prometheus-prometheus --timeout=300s; step "prometheus ready"
 health; step "health exit code $?"
 helm -n eai history eai
+echo "-- the way in (Stage 5): the Ingress rules, and the same paths through Traefik on this machine (expected 200, 200, 401, 404)"
+kubectl -n eai get ingress
+for p in /health /realms/eai/.well-known/openid-configuration; do echo "  $(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1$p)  GET $p"; done
+echo "  $(curl -s -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' -d '{}' http://127.0.0.1/api/v1/ingest/bulk)  POST /api/v1/ingest/bulk (no token)"
+echo "  $(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1/realms/master/.well-known/openid-configuration)  GET /realms/master/... (not routed)"
 echo "-- the Secret eai-secrets, kept by the External Secrets Operator"
 secretcheck
 echo "-- the database: connections and replication slots"

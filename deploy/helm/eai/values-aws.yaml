@@ -7,6 +7,13 @@
 image:
   registry: 591019227587.dkr.ecr.ap-south-1.amazonaws.com/eai-aws-poc
 
+# The way in (Stage 5): API Gateway -> VPC Link -> the machine's port 80 -> k3s's Traefik -> these Ingress rules
+# (templates\ingress.yaml). Keycloak's name and the gateway's token issuer are the public address, which is not written
+# here: deploy/aws/stack-install.sh gives it at install (--set-string config.kcHostname=<address>, config.jwtIssuer=
+# <address>/realms/eai), from the session layer's output api_endpoint, as for postgres.host.
+ingress:
+  enabled: true
+
 # k3s's StorageClass: a folder on the machine's own disk (gone with the machine at the end of a session).
 storageClass: local-path
 

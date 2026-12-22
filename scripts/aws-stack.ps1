@@ -9,14 +9,21 @@
 #   -Step Database the RDS database from inside (Stage 3): connections and their encryption, the replication slots
 #   -Step Secrets  the Secret eai-secrets as the External Secrets Operator keeps it (Stage 4): each key's length and
 #                  whether it equals its parameter, never a value
+#   -Step Front    Stage 5: the public address from the laptop: health 200, ingest without a token 401, a closed path
+#                  404, and the token issuer Keycloak publishes (must be <address>/realms/eai)
+#   -Step Deploy   Stage 5: what CI's deploy job does, sent from the laptop: the Systems Manager document eai-aws-poc-deploy
+#                  with -Tag <build> (default: the newest chart in ECR) and, for the failed-release drill only, -ImageTag
+#   -Step E2E      Stage 5: the e2e suite (all but the resilience tests) as a Job inside the cluster, at the deployed
+#                  commit, calling the gateway and Keycloak through the PUBLIC address (the rest inside the cluster)
 #   -Step Log      the last 150 lines of the machine's /var/log/eai-stack.log (when a step's output was cut off)
 # Usage (from the repository root, after `terraform -chdir=infra/session apply`):
 #   powershell -ExecutionPolicy Bypass -File scripts\aws-stack.ps1 -Step Ready
 #   powershell -ExecutionPolicy Bypass -File scripts\aws-stack.ps1 -Step Install [-Tag <12-character tag>]
 #   ... -LogDir <folder>   also writes the output to <folder>\aws-stack-<step>.log (UTF-8)
 param(
-    [ValidateSet('Ready', 'Install', 'Health', 'Measure', 'Database', 'Secrets', 'Log')][string]$Step = 'Ready',
+    [ValidateSet('Ready', 'Install', 'Health', 'Measure', 'Database', 'Secrets', 'Front', 'Deploy', 'E2E', 'Log')][string]$Step = 'Ready',
     [string]$Tag = '',        # empty: the newest chart CI published to ECR, and the images of the same build
+    [string]$ImageTag = '',   # -Step Deploy only: another image tag than -Tag (the failed-release drill)
     [string]$LogDir = ''      # empty: the console only
 )
 $ErrorActionPreference = 'Continue'
@@ -61,10 +68,10 @@ function Send-File([string]$local, [string]$remote) {
     if ($md5) { Say "  machine: $($md5.Trim())" } else { Say '  machine: (no MD5 returned)' }
 }
 
-# A machine-side script: TAG=<tag> and DBHOST=<the database's address>, then deploy/aws/common.sh, then the step's own
-# lines; Linux line ends.
+# A machine-side script: TAG=<tag>, DBHOST=<the database's address> and API=<the public address>, then
+# deploy/aws/common.sh, then the step's own lines; Linux line ends.
 function New-RemoteScript([string]$name, [string[]]$body) {
-    $text = (@("TAG=$script:tag", "DBHOST=$script:db") + (Get-Content (Join-Path $repo 'deploy\aws\common.sh')) + $body) -join "`n"
+    $text = (@("TAG=$script:tag", "DBHOST=$script:db", "API=$script:api") + (Get-Content (Join-Path $repo 'deploy\aws\common.sh')) + $body) -join "`n"
     $file = Join-Path $env:TEMP $name
     [IO.File]::WriteAllText($file, $text + "`n", (New-Object Text.ASCIIEncoding))
     $file
@@ -82,6 +89,14 @@ if (-not ($script:db -match '^eai-aws-poc-db\.[a-z0-9]+\.ap-south-1\.rds\.amazon
     $script:db = ''
 }
 Say "database: $(if ($script:db) { $script:db } else { '(none)' })"
+# Stage 5: the public address (the foundation's API, read by the session layer). Needed by -Step Install (Keycloak's
+# name and the token issuer), -Step Front and -Step E2E.
+$script:api = (terraform -chdir="$repo\infra\session" output -raw api_endpoint 2>$null)
+if (-not ($script:api -match '^https://[a-z0-9]+\.execute-api\.ap-south-1\.amazonaws\.com$')) {
+    if ($Step -in @('Install', 'Front', 'E2E')) { Fail "no public address: run terraform -chdir=infra/session apply first (output: $script:api)" }
+    $script:api = ''
+}
+Say "public address: $(if ($script:api) { $script:api } else { '(none)' })"
 $t0 = Get-Date
 
 # ---- Which build: the newest chart in ECR, unless -Tag is given. ----
@@ -138,6 +153,44 @@ elseif ($Step -eq 'Secrets') {
 elseif ($Step -eq 'Measure') {
     Send-File (New-RemoteScript 'eai-measure.sh' @('measure')) '/root/eai-measure.sh'
     Invoke-Remote @('bash /root/eai-measure.sh') 120 | ForEach-Object { Say $_ }
+}
+elseif ($Step -eq 'Front') {
+    # curl.exe (Windows 10 and later) prints the status; the body's first 120 characters follow.
+    $tmp = Join-Path $env:TEMP 'eai-front.txt'
+    function Hit([string]$m, [string]$p, [string]$expect) {
+        Remove-Item $tmp -ErrorAction SilentlyContinue
+        $code = & curl.exe -s -o $tmp -w '%{http_code}' -X $m -H 'Content-Type: application/json' $(if ($m -eq 'POST') { @('--data-binary', '{}') }) "$script:api$p" 2>&1
+        $b = if (Test-Path $tmp) { "$(Get-Content $tmp -Raw)" -replace '\s+', ' ' } else { '' }
+        if ($b.Length -gt 120) { $b = $b.Substring(0, 120) + '...' }
+        Say ("  {0} {1}  {2} {3} | {4}" -f $code, $(if ("$code" -eq $expect) { 'as expected' } else { "EXPECTED $expect" }), $m, $p, $b)
+    }
+    Hit 'GET' '/health' '200'
+    Hit 'POST' '/api/v1/ingest/bulk' '401'
+    Hit 'GET' '/realms/master/.well-known/openid-configuration' '404'
+    Hit 'GET' '/realms/eai/.well-known/openid-configuration' '200'
+    $iss = ((Get-Content $tmp -Raw) | ConvertFrom-Json).issuer
+    Say "  issuer: $iss $(if ($iss -eq "$script:api/realms/eai") { '(the public address: as expected)' } else { "(EXPECTED $script:api/realms/eai)" })"
+}
+elseif ($Step -eq 'Deploy') {
+    # Exactly what CI's deploy job sends (.github/workflows/deploy.yml): the document, with the build as its parameter.
+    $pf = Join-Path $env:TEMP 'eai-deploy-params.json'
+    Set-Content $pf (@{ Tag = @($script:tag); ImageTag = @($ImageTag) } | ConvertTo-Json -Depth 3) -Encoding ASCII
+    Say "-- sending eai-aws-poc-deploy: Tag=$script:tag ImageTag=$(if ($ImageTag) { $ImageTag } else { '(same)' })"
+    $cid = aws ssm send-command --region $region --document-name eai-aws-poc-deploy --instance-ids $script:id `
+        --parameters "file://$pf" --timeout-seconds 600 --query 'Command.CommandId' --output text 2>&1
+    if ($LASTEXITCODE -ne 0) { Fail "send-command: $cid" }
+    Say "command: $cid"
+    do {
+        Start-Sleep -Seconds 15
+        $inv = aws ssm get-command-invocation --region $region --command-id $cid --instance-id $script:id --output json 2>$null | ConvertFrom-Json
+    } while (-not $inv -or $inv.Status -in @('Pending', 'InProgress', 'Delayed'))
+    Say "[command status: $($inv.Status), exit code $($inv.ResponseCode)]"
+    "$($inv.StandardOutputContent)" -split "`n" | ForEach-Object { Say $_ }
+    if ($inv.StandardErrorContent) { Say '-- stderr:'; "$($inv.StandardErrorContent)" -split "`n" | Select-Object -Last 20 | ForEach-Object { Say $_ } }
+}
+elseif ($Step -eq 'E2E') {
+    Send-File (New-RemoteScript 'eai-e2e.sh' (Get-Content (Join-Path $repo 'deploy\aws\e2e-job.sh'))) '/root/eai-e2e.sh'
+    Invoke-Remote @('bash /root/eai-e2e.sh') 1500 | ForEach-Object { Say $_ }
 }
 else {
     Invoke-Remote @('tail -n 150 /var/log/eai-stack.log') 60 | ForEach-Object { Say $_ }
