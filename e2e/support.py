@@ -34,6 +34,9 @@ import kafka_lag  # noqa: E402  (an import after code: it needs the line above f
 GATEWAY_URL = os.environ.get("GATEWAY_URL", "http://127.0.0.1:8081")
 VALIDATOR_URL = os.environ.get("VALIDATOR_URL", "http://127.0.0.1:8082")
 POSTGRES_PORT = os.environ.get("POSTGRES_HOST_PORT", "5432")
+# POC 6 (AWS), Stage 5: the database's address. Default 127.0.0.1, as before (see database_url); on AWS the suite runs
+# inside the cluster and reaches RDS by its own address (deploy/aws/e2e-job.sh).
+POSTGRES_HOST = os.environ.get("POSTGRES_HOST", "127.0.0.1")
 # POC 4, Stage 6: the event side of the stack, at docker-compose.events.yml's published ports.
 USAGE_URL = os.environ.get("USAGE_URL", "http://127.0.0.1:8084")                 # usage-service's read endpoint
 NOTIFICATION_URL = os.environ.get("NOTIFICATION_URL", "http://127.0.0.1:8087")   # notification-service's
@@ -49,7 +52,9 @@ DISCOVERY_URL = f"{KEYCLOAK_URL}/realms/eai/.well-known/openid-configuration"   
 # What every token SAYS its issuer is, whichever address it was fetched through: the name Keycloak was told to
 # publish (KC_HOSTNAME in docker-compose.security.yml) plus the realm path. A name to compare, not an address to call
 # (A4). The gateway demands exactly this text (SECURITY_JWT_ISSUER).
-ISSUER = "http://localhost:8180/realms/eai"
+# POC 6 (AWS), Stage 5: on AWS Keycloak publishes the public address as its name, so the issuer differs there; the
+# default is the laptop's and CI's.
+ISSUER = os.environ.get("TOKEN_ISSUER", "http://localhost:8180/realms/eai")
 
 JSON_HEADERS = {"Content-Type": "application/json"}
 
@@ -71,7 +76,7 @@ def database_url(database: str = "smart_meter_warehouse") -> str:
     # "localhost" can stall for minutes before the first query (Stage 3, section 3.3); the numeric address cannot.
     return (
         f"postgresql://smart_meter_admin:{os.environ['POSTGRES_PASSWORD']}"
-        f"@127.0.0.1:{POSTGRES_PORT}/{database}"
+        f"@{POSTGRES_HOST}:{POSTGRES_PORT}/{database}"
     )
 
 

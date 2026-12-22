@@ -9,6 +9,7 @@
 # Run (from the repository root, after `aws login`):
 #   powershell -ExecutionPolicy Bypass -File scripts\aws-billable-check.ps1
 #   powershell -ExecutionPolicy Bypass -File scripts\aws-billable-check.ps1 -Regions ap-south-1   # one Region only
+#   powershell -ExecutionPolicy Bypass -File scripts\aws-billable-check.ps1 -Regions ap-south-1,us-east-1   # the short check
 #   powershell -ExecutionPolicy Bypass -File scripts\aws-billable-check.ps1 -Log C:\poc\scratch\check.log
 #
 # Exit code: 0 = nothing that costs money while idle; 2 = something was found; 1 = could not run (no sign-in).
@@ -25,6 +26,9 @@ param(
 )
 
 $ErrorActionPreference = 'Continue'
+# Stage 5: "powershell -File ... -Regions ap-south-1,us-east-1" hands the script ONE text "ap-south-1,us-east-1"
+# (Windows PowerShell does not split commas given with -File). Split them here, so both ways of calling work.
+$Regions = @($Regions | ForEach-Object { "$_" -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
 $script:found = 0                  # number of COSTS-WHILE-IT-EXISTS findings
 $script:idle = 0                   # number of COSTS-ONLY-WHEN-USED findings
 $script:errors = 0                 # number of calls that failed (service missing in a Region, or no permission)

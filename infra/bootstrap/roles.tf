@@ -57,8 +57,11 @@ resource "aws_iam_role" "ci" {
   tags                 = local.tags
 }
 
-# What CI may do, for now: publish images and the Helm chart to this POC's ECR repositories (Stage 1B).
-# The deploy permissions (Systems Manager commands to one machine) are added in Stage 5, when they are needed.
+# What CI may do: publish images and the Helm chart to this POC's ECR repositories (Stage 1B), and deploy a build to the
+# session's machine (Stage 5: the deploy job of .github/workflows/deploy.yml).
+# Accepted Trivy finding AVD-AWS-0057 (wildcard resource): ecr:GetAuthorizationToken, ec2:DescribeInstances and
+# Systems Manager's command-status reads accept no narrower resource; every action that changes something is limited.
+#trivy:ignore:AVD-AWS-0057:exp:2027-03-31
 data "aws_iam_policy_document" "ci_permissions" {
   # Signing in to ECR. This action cannot be limited to a repository: it returns a registry-wide login token.
   statement {
@@ -82,6 +85,41 @@ data "aws_iam_policy_document" "ci_permissions" {
       "ecr:DescribeRepositories",
     ]
     resources = [local.ecr_repositories]
+  }
+
+  # Stage 5, the deploy. Sending a command needs permission on BOTH the document and the target. The document: only
+  # eai-aws-poc-deploy (infra/foundation/deploy.tf), so CI cannot run any other command on the machine (AWS's general
+  # AWS-RunShellScript is not allowed).
+  statement {
+    sid       = "DeployDocumentOnly"
+    actions   = ["ssm:SendCommand"]
+    resources = ["arn:aws:ssm:ap-south-1:${local.account_id}:document/eai-aws-poc-deploy"]
+  }
+
+  # The target: only an instance tagged Name=eai-aws-poc-machine (the session layer's machine). A separate statement,
+  # because the tag condition would fail on the document, which has no such tag.
+  statement {
+    sid       = "DeployToTheMachineOnly"
+    actions   = ["ssm:SendCommand"]
+    resources = ["arn:aws:ec2:ap-south-1:${local.account_id}:instance/*"]
+    condition {
+      test     = "StringEquals"
+      variable = "ssm:resourceTag/Name"
+      values   = ["eai-aws-poc-machine"]
+    }
+  }
+
+  # Reading: which machine is running (by tag), how the command went, and the public address for the smoke test.
+  statement {
+    sid       = "DeployReads"
+    actions   = ["ec2:DescribeInstances", "ssm:GetCommandInvocation", "ssm:ListCommandInvocations"]
+    resources = ["*"]
+  }
+
+  statement {
+    sid       = "ApiAddress"
+    actions   = ["apigateway:GET"]
+    resources = ["arn:aws:apigateway:ap-south-1::/apis", "arn:aws:apigateway:ap-south-1::/apis/*"]
   }
 }
 
