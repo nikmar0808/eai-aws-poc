@@ -41,7 +41,7 @@
         <dependency>
             <groupId>org.springdoc</groupId>
             <artifactId>springdoc-openapi-starter-webmvc-api</artifactId>
-            <version>2.10.1</version>
+            <version>2.10.2</version>
         </dependency>        
         <!-- <dependency> added for /health but failing vulnerability in dependency scan, so reverting for now
             <groupId>org.springframework.boot</groupId>
@@ -55,7 +55,7 @@
         <dependency>
             <groupId>org.wiremock</groupId>
             <artifactId>wiremock-standalone</artifactId>
-            <version>3.13.2</version>
+            <version>3.13.3</version>
             <scope>test</scope>
         </dependency>
         <!-- Brings Spring Security, its OAuth2 resource-server filters and the Nimbus library that parses and verifies
