@@ -1,5 +1,5 @@
-# infra/session: what exists only while the learner works (Stage 2: the machine; Stage 3: the database; Stage 5 adds the
-# front door). `terraform apply` starts a session, `terraform destroy` ends it; between sessions nothing here costs
+# infra/session: what exists only while the learner works (Stage 2: the machine; Stage 3: the database; Stage 4: the
+# passwords; Stage 5: the machine's entry in the front door's Cloud Map service, so API Gateway can reach it). `terraform apply` starts a session, `terraform destroy` ends it; between sessions nothing here costs
 # money. It runs in HCP Terraform (workspace eai-aws-session, CLI-driven: started from the laptop, executed on HCP's
 # machines with the role eai-aws-poc-terraform, so no AWS key is involved).
 #
@@ -197,6 +197,44 @@ resource "aws_db_instance" "db" {
   monitoring_interval          = 0     # no Enhanced Monitoring (it needs another role, and writes to CloudWatch Logs)
 
   tags = merge(local.tags, { Name = "eai-aws-poc-db" })
+}
+
+# ---- The front door (Stage 5) -----------------------------------------------------------------------------------------
+# The API, its VPC Link and the Cloud Map service are the foundation's (infra/foundation/frontdoor.tf: free while
+# idle, and a permanent address). A session adds only this: the machine's PRIVATE address and Traefik's port as the one
+# entry of the service, which API Gateway looks up for every request. About USD 0.10 a month while it exists, by the
+# hour. Without it the address answers 503.
+data "aws_service_discovery_http_namespace" "front" {
+  name = "eai-aws-poc"
+}
+
+data "aws_service_discovery_service" "traefik" {
+  name         = "traefik"
+  namespace_id = data.aws_service_discovery_http_namespace.front.id
+}
+
+resource "aws_service_discovery_instance" "machine" {
+  instance_id = "machine"
+  service_id  = data.aws_service_discovery_service.traefik.id
+  attributes = {
+    AWS_INSTANCE_IPV4 = aws_instance.machine.private_ip # the attribute names are Cloud Map's own
+    AWS_INSTANCE_PORT = "80"
+  }
+}
+
+# The public address, read here so that scripts\aws-stack.ps1 finds it beside the machine and the database.
+data "aws_apigatewayv2_apis" "front" {
+  name          = "eai-aws-poc"
+  protocol_type = "HTTP"
+}
+
+data "aws_apigatewayv2_api" "front" {
+  api_id = one(data.aws_apigatewayv2_apis.front.ids) # exactly one API of that name, or the plan stops here
+}
+
+output "api_endpoint" {
+  description = "The public address: scripts\\aws-stack.ps1 gives it to the chart as Keycloak's name and the token issuer."
+  value       = data.aws_apigatewayv2_api.front.api_endpoint
 }
 
 output "instance_id" {

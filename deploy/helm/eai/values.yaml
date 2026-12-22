@@ -38,6 +38,12 @@ config:
   # an environment variable (envFrom), so a key added here reaches the gateway at its next start.
   extra: {}
 
+# ---- The way in from outside (POC 6 Stage 5: templates\ingress.yaml) -------------------------------------------------
+# Off here: kind has no ingress controller; the laptop uses port-forwards. values-aws.yaml switches it on for Traefik.
+ingress:
+  enabled: false
+  className: traefik        # k3s's built-in ingress controller (Traefik 3.7.19 with k3s v1.36.7+k3s1)
+
 # ---- PostgreSQL (StatefulSet) -------------------------------------------------------------------------------------------
 postgres:
   # true: the chart runs its own PostgreSQL (the StatefulSet postgres-db; kind on the laptop and in CI).

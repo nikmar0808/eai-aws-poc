@@ -72,8 +72,8 @@ resource "aws_route_table_association" "this" {
 
 # --- Security groups: a firewall around each resource. Rules are separate resources (the provider's current way). ---
 
-# The machine (Stage 2). No inbound rule at all: the learner reaches it through Systems Manager, which the machine's
-# agent connects to OUTWARD. Inbound from the load balancer is added in Stage 5.
+# The machine (Stage 2). The learner reaches it through Systems Manager, which the machine's agent connects to OUTWARD.
+# Its only inbound rule is port 80 from API Gateway's VPC Link (Stage 5, frontdoor.tf); nothing from the internet.
 resource "aws_security_group" "machine" {
   name        = "eai-aws-poc-machine"
   description = "The k3s machine: no inbound; all outbound (ECR, SSM, packages)"
