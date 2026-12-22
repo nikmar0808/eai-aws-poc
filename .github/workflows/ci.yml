@@ -88,7 +88,7 @@ jobs:
       # version: the TruffleHog image the action runs. Without it the action pulls ghcr.io/...:latest whatever its own
       # tag says, so a new release could fail a push in which nothing changed (Stage 4, lesson A12). Keep it equal to
       # the action's tag: Dependabot moves the tag, and its pull request must move this value with it.
-      - uses: trufflesecurity/trufflehog@v3.100.1
+      - uses: trufflesecurity/trufflehog@v3.100.2
         with: { version: "3.100.1", extra_args: "--results=verified,unknown" }
       # Gitleaks: generic secret rules plus the project's own retired literals. The literals live in the repository
       # secret GITLEAKS_PROJECT_REGEX, never in the repository, and --redact keeps any finding out of this public log.
