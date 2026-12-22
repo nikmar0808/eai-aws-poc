@@ -9,6 +9,7 @@
 # Run (from the repository root, after `aws login`):
 #   powershell -ExecutionPolicy Bypass -File scripts\aws-billable-check.ps1
 #   powershell -ExecutionPolicy Bypass -File scripts\aws-billable-check.ps1 -Regions ap-south-1   # one Region only
+#   powershell -ExecutionPolicy Bypass -File scripts\aws-billable-check.ps1 -Regions ap-south-1,us-east-1   # the short check
 #   powershell -ExecutionPolicy Bypass -File scripts\aws-billable-check.ps1 -Log C:\poc\scratch\check.log
 #
 # Exit code: 0 = nothing that costs money while idle; 2 = something was found; 1 = could not run (no sign-in).
@@ -25,6 +26,9 @@ param(
 )
 
 $ErrorActionPreference = 'Continue'
+# Stage 5: "powershell -File ... -Regions ap-south-1,us-east-1" hands the script ONE text "ap-south-1,us-east-1"
+# (Windows PowerShell does not split commas given with -File). Split them here, so both ways of calling work.
+$Regions = @($Regions | ForEach-Object { "$_" -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
 $script:found = 0                  # number of COSTS-WHILE-IT-EXISTS findings
 $script:idle = 0                   # number of COSTS-ONLY-WHEN-USED findings
 $script:errors = 0                 # number of calls that failed (service missing in a Region, or no permission)
@@ -95,6 +99,9 @@ foreach ($r in $Regions) {
     # Databases (running or stopped: storage is charged either way) and manual snapshots of them.
     Check $r 'RDS instances' 'COSTS-WHILE-IT-EXISTS' @('rds', 'describe-db-instances', '--query', 'DBInstances[].[DBInstanceIdentifier,DBInstanceClass,DBInstanceStatus]')
     Check $r 'RDS manual snapshots' 'COSTS-WHILE-IT-EXISTS' @('rds', 'describe-db-snapshots', '--snapshot-type', 'manual', '--query', 'DBSnapshots[].[DBSnapshotIdentifier,AllocatedStorage]')
+    # Automated backups RDS keeps after its database is deleted (kept unless the delete asked otherwise; charged as
+    # backup storage). The session layer deletes them with the database (delete_automated_backups); this line proves it.
+    Check $r 'RDS retained backups' 'COSTS-WHILE-IT-EXISTS' @('rds', 'describe-db-instance-automated-backups', '--query', 'DBInstanceAutomatedBackups[].[DBInstanceIdentifier,Status,AllocatedStorage]')
     # EKS clusters: USD 0.10 an hour each for the control plane alone.
     Check $r 'EKS clusters' 'COSTS-WHILE-IT-EXISTS' @('eks', 'list-clusters', '--query', 'clusters[]')
     # Container image repositories: charged per GB stored.

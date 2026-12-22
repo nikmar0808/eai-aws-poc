@@ -51,7 +51,7 @@ spec:
               containerPort: 8084
           env:
             - name: USAGE_DB_HOST
-              value: postgres-db
+              value: {{ include "eai.pgHost" $ | quote }}
             - name: USAGE_DB_USER
               value: usage_app
             - name: USAGE_DB_PASSWORD

@@ -48,7 +48,10 @@ $required = @(
     'image-scan (eai-kafka-connect)',                 # POC 5 Stage 8: the fifth image
     'e2e',                                            # ci.yml: the whole Compose stack and the end-to-end suite
     'chart-check',                                    # ci.yml, POC 5 Stage 7: the Helm chart and its alert rules
-    'k8s-kind'                                        # ci.yml, POC 5 Stage 7: the chart installed into a kind cluster
+    'k8s-kind',                                       # ci.yml, POC 5 Stage 7: the chart installed into a kind cluster
+    'changes',                                        # ci.yml, POC 6 Stage 1B: the path filter. Required because a failed
+                                                      #   changes job skips the jobs that need it, and a skipped check counts as passed
+    'iac-check'                                       # ci.yml, POC 6 Stage 1B: terraform fmt and validate, Trivy's config scan
 )
 $actionsAppId = 15368                                 # GitHub Actions' app ID: only a check from Actions counts
 

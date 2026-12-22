@@ -1,0 +1,54 @@
+# What is particular to the AWS machine (POC 6, Stage 2), given on top of values.yaml with -f, as values-kind.yaml is
+# for the laptop. Only settings that differ between clusters belong here. scripts\aws-stack.ps1 -Step Install copies
+# this file to the machine and installs the chart from ECR with it.
+
+# Where the machine pulls this project's images: ECR, <registry>/eai-aws-poc/<image>:<tag>. The machine signs in with its
+# role through the ECR credential helper (no password, no pull secret).
+image:
+  registry: 591019227587.dkr.ecr.ap-south-1.amazonaws.com/eai-aws-poc
+
+# The way in (Stage 5): API Gateway -> VPC Link -> the machine's port 80 -> k3s's Traefik -> these Ingress rules
+# (templates\ingress.yaml). Keycloak's name and the gateway's token issuer are the public address, which is not written
+# here: deploy/aws/stack-install.sh gives it at install (--set-string config.kcHostname=<address>, config.jwtIssuer=
+# <address>/realms/eai), from the session layer's output api_endpoint, as for postgres.host.
+ingress:
+  enabled: true
+
+# k3s's StorageClass: a folder on the machine's own disk (gone with the machine at the end of a session).
+storageClass: local-path
+
+# The monitoring stack runs on the machine (scripts\aws-stack.ps1 installs it before the chart).
+monitoring:
+  enabled: true
+  kafkaExporter:
+    resources: { requests: { cpu: 25m } } # 50m in values.yaml
+
+# PostgreSQL is RDS (infra/session, POC 6 Stage 3), not a pod: the chart's StatefulSet is not made, and every pod, Job
+# and connector connects to postgres.host. The address is not written here: scripts\aws-stack.ps1 reads it from the
+# session layer's output db_address and deploy/aws/stack-install.sh gives it with --set-string postgres.host=<address>.
+postgres:
+  enabled: false
+
+# CPU REQUESTS, lowered from measurement. A request is a reservation the scheduler counts before it places a pod, not
+# a limit on use. With values.yaml's requests the stack reserved 1920m of the machine's 2000m and Prometheus could
+# not be placed ("Insufficient cpu"), while the pods USED 215m (Stage 2 pre-check, round 2). With these, the whole
+# stack with monitoring reserved 1195m and used about 243m (Stage 2); without the in-cluster PostgreSQL (Stage 3) it
+# reserves 1145m. Memory requests and all limits stay as in values.yaml.
+keycloak:
+  resources: { requests: { cpu: 100m } }    # 200m
+pythonValidator:
+  replicas: 1                               # 2 in values.yaml: one machine gains nothing from a second copy
+  resources: { requests: { cpu: 50m } }     # 100m
+javaGateway:
+  resources: { requests: { cpu: 100m } }    # 200m
+schemaRegistry:
+  resources: { requests: { cpu: 50m } }     # 100m
+kafka:
+  resources: { requests: { cpu: 100m } }    # 200m
+  topicOperatorResources: { requests: { cpu: 25m } } # 50m
+connect:
+  resources: { requests: { cpu: 100m } }    # 200m
+usageService:
+  resources: { requests: { cpu: 50m } }     # 100m
+notificationService:
+  resources: { requests: { cpu: 25m } }     # 50m

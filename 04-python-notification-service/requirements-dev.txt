@@ -4,8 +4,8 @@
 httpx==0.29.0
 pytest==9.2.0
 pytest-cov==7.1.0
-ruff==0.17.6
-mypy==2.4.1
+ruff==0.17.8
+mypy==2.5.0
 # The contract tests check the service's view of each event against the shared JSON Schemas in docs/api/events.
 jsonschema==4.26.0
 rfc3339-validator==0.1.4

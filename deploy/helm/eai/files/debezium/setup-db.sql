@@ -14,9 +14,17 @@
 --    psql's \gexec runs whatever text the SELECT returned (nothing, on a second run).
 SELECT 'CREATE ROLE debezium' WHERE NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'debezium') \gexec
 
--- LOGIN: may connect. REPLICATION: may open a replication connection and create a replication slot, which is how
--- Debezium reads the change log (WAL). Not a superuser, and owns nothing.
-ALTER ROLE debezium WITH LOGIN REPLICATION PASSWORD :'dbz_password';
+-- LOGIN: may connect. Not a superuser, and owns nothing.
+ALTER ROLE debezium WITH LOGIN PASSWORD :'dbz_password';
+
+-- The right to open a replication connection and create a replication slot, which is how Debezium reads the change log
+-- (WAL). On a plain PostgreSQL (Compose, kind) that is the role attribute REPLICATION. On Amazon RDS (POC 6, Stage 3)
+-- the administrator is not a superuser and may not set that attribute ("Only roles with the REPLICATION attribute may
+-- change the REPLICATION attribute"); RDS gives the same right through its own role rds_replication instead. The SELECT
+-- writes whichever statement fits this server, and \gexec runs it.
+SELECT CASE WHEN EXISTS (SELECT FROM pg_roles WHERE rolname = 'rds_replication')
+            THEN 'GRANT rds_replication TO debezium'
+            ELSE 'ALTER ROLE debezium WITH REPLICATION' END \gexec
 
 -- 2. The least rights that let it read the outbox and nothing else.
 GRANT CONNECT ON DATABASE smart_meter_warehouse TO debezium;   -- may connect to this database
@@ -34,3 +42,6 @@ WHERE NOT EXISTS (SELECT FROM pg_publication WHERE pubname = 'dbz_outbox') \gexe
 -- 4. Show the result in the job's log: what the publication sends, and the role's attributes.
 SELECT pubname, pubinsert, pubupdate, pubdelete FROM pg_publication WHERE pubname = 'dbz_outbox';
 SELECT rolname, rolcanlogin, rolreplication, rolsuper FROM pg_roles WHERE rolname = 'debezium';
+-- On RDS rolreplication shows f: the right comes from membership of rds_replication, listed here (no rows elsewhere).
+SELECT r.rolname AS debezium_member_of FROM pg_auth_members m JOIN pg_roles r ON r.oid = m.roleid
+WHERE m.member = (SELECT oid FROM pg_roles WHERE rolname = 'debezium');

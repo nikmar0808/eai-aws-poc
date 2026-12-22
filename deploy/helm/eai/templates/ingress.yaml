@@ -1,0 +1,44 @@
+{{- /*
+The way in from outside the cluster (POC 6 Stage 5), for an ingress controller such as k3s's Traefik. Off by default:
+the kind cluster has no ingress controller and the laptop reaches the services by port-forward (ADR-021).
+On AWS (values-aws.yaml) API Gateway sends three kinds of path through its VPC Link to the machine's port 80, where
+Traefik routes them by these rules. Only these paths are routed; anything else gets Traefik's 404 (and API Gateway
+already refuses everything but the same three).
+*/}}
+{{- if .Values.ingress.enabled }}
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: eai-gateway
+  labels:
+    {{- include "eai.labels" (dict "ctx" $ "app" "java-gateway") | nindent 4 }}
+spec:
+  ingressClassName: {{ .Values.ingress.className }}
+  rules:
+    - http:
+        paths:
+          # The gateway's public health check (no token), and its API (a token checked by the gateway itself).
+          - path: /health
+            pathType: Exact
+            backend: { service: { name: java-gateway, port: { number: 8081 } } }
+          - path: /api
+            pathType: Prefix
+            backend: { service: { name: java-gateway, port: { number: 8081 } } }
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: eai-keycloak
+  labels:
+    {{- include "eai.labels" (dict "ctx" $ "app" "keycloak") | nindent 4 }}
+spec:
+  ingressClassName: {{ .Values.ingress.className }}
+  rules:
+    - http:
+        paths:
+          # The realm eai only (tokens, discovery, keys). Not /realms/master, not /admin: Keycloak's administration
+          # stays inside the cluster.
+          - path: /realms/eai
+            pathType: Prefix
+            backend: { service: { name: keycloak, port: { number: 8080 } } }
+{{- end }}

@@ -5,6 +5,8 @@ service and both connectors, for nothing. The StorageClass comes from the cluste
 The disk (PersistentVolumeClaim data-postgres-db-0) is made by the StatefulSet, not by Helm: "helm uninstall" removes
 the StatefulSet but leaves the disk and its data.
 */}}
+{{- /* POC 6, Stage 3: on AWS the database is RDS (postgres.enabled: false in values-aws.yaml), so none of this is made. */}}
+{{- if .Values.postgres.enabled }}
 apiVersion: v1
 kind: Service
 metadata:
@@ -91,3 +93,4 @@ spec:
         resources:
           requests:
             storage: {{ .Values.postgres.storageSize }}
+{{- end }}

@@ -1,0 +1,139 @@
+# POC 6, Stage 5: the deploy. A build that CI tested and published (images and chart in ECR, tagged with its develop
+# commit) goes onto the session's k3s machine, after a person approves it. No AWS key exists anywhere: each job asks
+# GitHub for an OIDC token and AWS exchanges it for one hour of the role eai-aws-poc-ci (infra/bootstrap/roles.tf).
+#
+#   find   (no approval)  which build (the newest one in ECR that is part of main, or the one asked for), which machine
+#                          is running (the session layer's, by tag), the public address. No machine: nothing to deploy,
+#                          the run ends green with a notice (sessions run only while the learner works).
+#   deploy (environment production: waits for a required reviewer; branch main only; scripts\set-environment.ps1)
+#                          sends the Systems Manager document eai-aws-poc-deploy (infra/foundation/deploy.tf), the ONLY
+#                          command the role may send, to the ONLY machine it may reach. On the machine deploy/aws/deploy.sh
+#                          upgrades, judges health, and rolls back by itself on failure. Then a smoke test through the
+#                          public address.
+# Runs after every promotion into main (a push to main), or by hand: gh workflow run deploy.yml --ref main [-f tag=<12>].
+name: Deploy
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Build to deploy: 12 characters of a develop commit that is part of main (empty: the newest)"
+        required: false
+        default: ""
+
+permissions: { contents: read }
+
+# One deploy at a time; a second one waits instead of cancelling the first (a half-finished upgrade must finish).
+concurrency: { group: deploy-production, cancel-in-progress: false }
+
+jobs:
+  find:
+    runs-on: ubuntu-latest
+    permissions: { id-token: write, contents: read }   # id-token: write lets the job ask GitHub for its OIDC token
+    outputs:
+      tag: ${{ steps.build.outputs.tag }}
+      instance: ${{ steps.machine.outputs.instance }}
+      api: ${{ steps.machine.outputs.api }}
+    steps:
+      - uses: actions/checkout@v7
+        with: { fetch-depth: 0 }                       # the whole history: "is this build part of main?"
+      - uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ vars.AWS_CI_ROLE_ARN }}
+          aws-region: ap-south-1
+          role-session-name: deploy-find-${{ github.run_id }}
+      # The build: the one asked for, or the newest chart in ECR whose commit is part of main. Never a build main does
+      # not contain: what is deployed is what was reviewed and promoted.
+      - id: build
+        env:
+          ASKED: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          part_of_main() { c=$(git rev-parse --verify --quiet "$1^{commit}") && git merge-base --is-ancestor "$c" HEAD; }
+          if [ -n "$ASKED" ]; then
+            [[ "$ASKED" =~ ^[0-9a-f]{12}$ ]] || { echo "::error::tag must be 12 hexadecimal characters"; exit 1; }
+            part_of_main "$ASKED" || { echo "::error::$ASKED is not a commit of main"; exit 1; }
+            TAG=$ASKED
+          else
+            TAG=""
+            for v in $(aws ecr describe-images --repository-name eai-aws-poc/charts/eai \
+                         --query 'reverse(sort_by(imageDetails,&imagePushedAt))[].imageTags[0]' --output text); do
+              t=${v##*-sha-}
+              if part_of_main "$t"; then TAG=$t; break; fi
+            done
+            [ -n "$TAG" ] || { echo "::error::no published build is part of main"; exit 1; }
+          fi
+          aws ecr describe-images --repository-name eai-aws-poc/charts/eai --image-ids imageTag="0.1.0-sha-$TAG" > /dev/null \
+            || { echo "::error::chart 0.1.0-sha-$TAG is not in ECR"; exit 1; }
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "build: $TAG ($(git log -1 --format=%s "$TAG"))" | tee -a "$GITHUB_STEP_SUMMARY"
+      # The machine: the session layer's, running. None: no session now, nothing to deploy (green, with a notice).
+      - id: machine
+        run: |
+          set -euo pipefail
+          ids=$(aws ec2 describe-instances --filters Name=tag:Name,Values=eai-aws-poc-machine Name=instance-state-name,Values=running \
+                  --query 'Reservations[].Instances[].InstanceId' --output text)
+          n=$(echo $ids | wc -w)
+          [ "$n" -le 1 ] || { echo "::error::$n machines are running; expected one"; exit 1; }
+          API=$(aws apigatewayv2 get-apis --query "Items[?Name=='eai-aws-poc'].ApiEndpoint | [0]" --output text)
+          echo "instance=$ids" >> "$GITHUB_OUTPUT"
+          echo "api=$API" >> "$GITHUB_OUTPUT"
+          if [ "$n" -eq 0 ]; then echo "::notice::no session is running (no machine): nothing to deploy"; fi
+          echo "machine: ${ids:-none}; public address: $API" | tee -a "$GITHUB_STEP_SUMMARY"
+
+  deploy:
+    needs: find
+    if: needs.find.outputs.instance != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    environment:
+      name: production                                 # waits here for approval (scripts\set-environment.ps1)
+      url: ${{ needs.find.outputs.api }}
+    permissions: { id-token: write, contents: read }
+    env:
+      TAG: ${{ needs.find.outputs.tag }}
+      INSTANCE: ${{ needs.find.outputs.instance }}
+      API: ${{ needs.find.outputs.api }}
+    steps:
+      - uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ vars.AWS_CI_ROLE_ARN }}  # this job's token says environment:production (the role's trust)
+          aws-region: ap-south-1
+          role-session-name: deploy-${{ github.run_id }}
+      # Run Command: the document and its one parameter. The output is the machine's deploy log (the first 24,000
+      # characters; everything is also in /var/log/eai-deploy.log on the machine).
+      - name: Deploy through Systems Manager (upgrade, health, rollback on failure)
+        run: |
+          set -euo pipefail
+          cid=$(aws ssm send-command --document-name eai-aws-poc-deploy --instance-ids "$INSTANCE" \
+                  --parameters "Tag=$TAG" --comment "deploy $TAG, run ${{ github.run_id }}" --query Command.CommandId --output text)
+          echo "command $cid: build $TAG to $INSTANCE"
+          for i in $(seq 1 240); do
+            sleep 10
+            st=$(aws ssm get-command-invocation --command-id "$cid" --instance-id "$INSTANCE" --query Status --output text 2>/dev/null || echo Pending)
+            case "$st" in Pending|InProgress|Delayed) continue ;; *) break ;; esac
+          done
+          aws ssm get-command-invocation --command-id "$cid" --instance-id "$INSTANCE" --query StandardOutputContent --output text
+          rc=$(aws ssm get-command-invocation --command-id "$cid" --instance-id "$INSTANCE" --query ResponseCode --output text)
+          echo "### Deploy of $TAG: status $st, exit code $rc" >> "$GITHUB_STEP_SUMMARY"
+          case "$rc" in
+            0) echo "deployed and healthy" ;;
+            3) echo "::error::the deploy failed; the machine rolled back to the previous revision, which is healthy"; exit 1 ;;
+            4) echo "::error::the deploy failed and the rollback is NOT healthy: see docs/runbooks/aws-deploy.md"; exit 1 ;;
+            *) echo "::error::the deploy could not run (exit code $rc, status $st)"; exit 1 ;;
+          esac
+      # The smoke test, from outside, with no secret: the public address answers, the gateway demands a token, and
+      # Keycloak publishes the public address as its token issuer.
+      - name: Smoke test through the public address
+        run: |
+          set -uo pipefail
+          rc=0
+          check() { c=$(curl -s -o /dev/null -w '%{http_code}' "$@"); echo "$c  $*"; [ "$c" = "$EXPECT" ] || rc=1; }
+          EXPECT=200 check "$API/health"
+          EXPECT=401 check -X POST -H 'Content-Type: application/json' -d '{}' "$API/api/v1/ingest/bulk"
+          EXPECT=404 check "$API/realms/master/.well-known/openid-configuration"
+          iss=$(curl -s "$API/realms/eai/.well-known/openid-configuration" | python3 -c 'import json,sys; print(json.load(sys.stdin)["issuer"])')
+          echo "issuer: $iss"; [ "$iss" = "$API/realms/eai" ] || { echo "::error::issuer is not the public address"; rc=1; }
+          exit $rc
